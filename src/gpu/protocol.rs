@@ -57,18 +57,28 @@ pub(super) fn helper_path() -> Option<PathBuf> {
     if let Ok(executable) = std::env::current_exe()
         && let Some(directory) = executable.parent()
     {
-        candidates.push(directory.join("vanity-gpu-helper.exe"));
-        candidates.push(directory.join("gpu").join("vanity-gpu-helper.exe"));
+        candidates.push(directory.join(gpu_helper_name()));
+        candidates.push(directory.join("gpu").join(gpu_helper_name()));
     }
     if let Ok(directory) = std::env::current_dir() {
         candidates.push(
             directory
                 .join("gpu-helper")
                 .join("bin")
-                .join("vanity-gpu-helper.exe"),
+                .join(gpu_helper_name()),
         );
     }
     candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn gpu_helper_name() -> &'static str {
+    "vanity-gpu-helper.exe"
+}
+
+#[cfg(not(windows))]
+fn gpu_helper_name() -> &'static str {
+    "vanity-gpu-helper"
 }
 
 pub(super) fn gpu_command(helper: &PathBuf) -> Command {

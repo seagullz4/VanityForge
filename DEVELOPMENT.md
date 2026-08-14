@@ -395,6 +395,17 @@ ed25519_precomp.bin
 .\gpu-helper\build.ps1
 ```
 
+Ubuntu 22.04+：
+
+```bash
+sudo apt install build-essential ocl-icd-opencl-dev
+./gpu-helper/build.sh
+```
+
+Linux helper 名称为 `vanity-gpu-helper`，Windows helper 名称为
+`vanity-gpu-helper.exe`。`src/gpu/protocol.rs` 根据编译目标选择文件名，不能在
+跨平台修改中重新写死 `.exe`。
+
 脚本会：
 
 1. 加载 Visual Studio 2022 Build Tools 的 `vcvars64.bat`。

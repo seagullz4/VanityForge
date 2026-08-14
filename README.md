@@ -92,6 +92,22 @@ cargo build --release --locked
 
 GPU helper 需要 Visual Studio 2022 C++ Build Tools。项目包含 OpenCL 头文件、内核和构建脚本，不要求安装 CUDA Toolkit。
 
+### Ubuntu 22.04+
+
+Ubuntu x86_64 使用 GNU/glibc 目标构建。GPU helper 依赖系统 OpenCL ICD loader，
+运行前安装 `libopencl1` 和显卡厂商的 OpenCL 驱动：
+
+```bash
+sudo apt update
+sudo apt install build-essential ocl-icd-opencl-dev libgl1 libx11-6 libxcb1 \
+  libxkbcommon0 fonts-noto-cjk
+./gpu-helper/build.sh
+cargo build --release --locked
+```
+
+主程序会依次查找同目录和 `gpu/` 子目录中的 `vanity-gpu-helper`。发布时必须
+同时携带 helper、全部 `.cl` 内核和 `ed25519_precomp.bin`。
+
 ## 硬件测试
 
 ```powershell

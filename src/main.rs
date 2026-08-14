@@ -1574,7 +1574,16 @@ impl eframe::App for VanityApp {
 
 fn configure_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
+    let font_candidates = [
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-VF.otf.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    ];
+    if let Some(bytes) = font_candidates
+        .iter()
+        .find_map(|path| std::fs::read(path).ok())
+    {
         fonts
             .font_data
             .insert("chinese".into(), FontData::from_owned(bytes).into());
