@@ -92,26 +92,6 @@ cargo build --release --locked
 
 GPU helper 需要 Visual Studio 2022 C++ Build Tools。项目包含 OpenCL 头文件、内核和构建脚本，不要求安装 CUDA Toolkit。
 
-## 一键上传 GitHub
-
-项目根目录提供 `upload_github.py`。它会临时克隆远程 `main`，只复制源码、文档、图标和 GPU 必需数据，排除 `target`、`dist`、`.codegraph`、`generated-wallets`、`gpu-helper/bin`、缓存、归档和本地编译产物；推送前还会审计 Git 暂存清单，并且不会使用强制推送。
-
-```powershell
-# 显示变更并确认后上传
-python .\upload_github.py
-
-# 全自动提交和推送
-python .\upload_github.py --yes
-
-# 尚未配置全局 Git 身份时
-python .\upload_github.py --yes --git-name "seagullz4" --git-email "你的提交邮箱"
-
-# 只检查将要上传的内容，不修改 GitHub
-python .\upload_github.py --dry-run
-```
-
-GitHub 登录由 Git Credential Manager 处理，脚本不会读取或保存 Token。
-
 ## 硬件测试
 
 ```powershell
