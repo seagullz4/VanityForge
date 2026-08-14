@@ -1,0 +1,52 @@
+#ifndef HPP_MODE
+#define HPP_MODE
+
+#include <string>
+
+#if defined(__APPLE__) || defined(__MACOSX)
+#include <OpenCL/cl.h>
+#else
+#include <CL/cl.h>
+#endif
+
+enum HashTarget {
+	ADDRESS,
+	CONTRACT,
+	HASH_TARGET_COUNT
+};
+
+class Mode {
+	private:
+		Mode();
+
+	public:
+		static Mode matching(const std::string strHex);
+		static Mode exact(const std::string strHex);
+		static Mode chainExact(const std::string & network, const std::string & prefix, const std::string & suffix);
+		static Mode chainBenchmark(const std::string & network);
+		static Mode range(const cl_uchar min, const cl_uchar max);
+		static Mode leading(const char charLeading);
+		static Mode leadingRange(const cl_uchar min, const cl_uchar max);
+		static Mode mirror();
+
+		static Mode benchmark();
+		static Mode zeros();
+		static Mode zeroBytes();
+		static Mode letters();
+		static Mode numbers();
+		static Mode doubles();
+
+		std::string name;
+
+		std::string kernel;
+
+		HashTarget target;
+		// Address, Contract, ...
+		std::string transformName() const;
+
+		cl_uchar data1[32];
+		cl_uchar data2[32];
+		cl_uchar score;
+};
+
+#endif /* HPP_MODE */
