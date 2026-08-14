@@ -939,6 +939,115 @@ __kernel void profanity_iterate_bitcoin_exact(
 	}
 }
 
+static inline int profanity_point_from_secret(
+		__global const point * const precomp,
+		const ulong4 secret,
+		point * const output) {
+	bool isFirst = true;
+	profanity_init_seed(precomp, output, &isFirst, 8 * 255 * 0, secret.x);
+	profanity_init_seed(precomp, output, &isFirst, 8 * 255 * 1, secret.y);
+	profanity_init_seed(precomp, output, &isFirst, 8 * 255 * 2, secret.z);
+	profanity_init_seed(precomp, output, &isFirst, 8 * 255 * 3, secret.w);
+	return !isFirst;
+}
+
+__kernel void profanity_batch_exact_match(
+		__global const point * const precomp,
+		__global const ulong4 * const secrets,
+		__global result * const pResult,
+		__constant const uchar * const data1,
+		__constant const uchar * const data2,
+		const ulong candidateCount) {
+	const size_t id = get_global_id(0);
+	if (id >= candidateCount) return;
+	point publicPoint;
+	if (!profanity_point_from_secret(precomp, secrets[id], &publicPoint)) return;
+	uint address[5];
+	profanity_keccak_address(&publicPoint.x, &publicPoint.y, 0, address);
+	__constant const uint * const mask = (__constant const uint *)data1;
+	__constant const uint * const want = (__constant const uint *)data2;
+	for (uint i = 0; i < 5; ++i) {
+		if ((address[i] & mask[i]) != want[i]) return;
+	}
+	uchar fingerprint[20];
+	for (uint i = 0; i < 20; ++i) fingerprint[i] = profanity_byte(address, i);
+	profanity_store_chain_match(id, fingerprint, pResult);
+}
+
+__kernel void profanity_batch_tron_exact(
+		__global const point * const precomp,
+		__global const ulong4 * const secrets,
+		__global result * const pResult,
+		__constant const uchar * const data1,
+		__constant const uchar * const data2,
+		const ulong candidateCount) {
+	const size_t id = get_global_id(0);
+	if (id >= candidateCount) return;
+	point publicPoint;
+	if (!profanity_point_from_secret(precomp, secrets[id], &publicPoint)) return;
+	uint address[5];
+	uchar payload[25];
+	uchar firstHash[32];
+	uchar secondHash[32];
+	uchar fingerprint[20];
+	profanity_keccak_address(&publicPoint.x, &publicPoint.y, 0, address);
+	payload[0] = 0x41;
+	for (uint i = 0; i < 20; ++i) {
+		fingerprint[i] = profanity_byte(address, i);
+		payload[i + 1] = fingerprint[i];
+	}
+	sha256_private(payload, 21, firstHash);
+	sha256_private(firstHash, 32, secondHash);
+	for (uint i = 0; i < 4; ++i) payload[21 + i] = secondHash[i];
+	if (base58_pattern_matches_25(payload, data2, data1[0], data1[1], data1[3])) {
+		profanity_store_chain_match(id, fingerprint, pResult);
+	}
+}
+
+__kernel void profanity_batch_p2pkh_exact(
+		__global const point * const precomp,
+		__global const ulong4 * const secrets,
+		__global result * const pResult,
+		__constant const uchar * const data1,
+		__constant const uchar * const data2,
+		const ulong candidateCount) {
+	const size_t id = get_global_id(0);
+	if (id >= candidateCount) return;
+	point publicPoint;
+	if (!profanity_point_from_secret(precomp, secrets[id], &publicPoint)) return;
+	uchar hash160[20];
+	uchar payload[25];
+	uchar firstHash[32];
+	uchar secondHash[32];
+	profanity_hash160(&publicPoint.x, &publicPoint.y, hash160);
+	payload[0] = data1[2];
+	for (uint i = 0; i < 20; ++i) payload[i + 1] = hash160[i];
+	sha256_private(payload, 21, firstHash);
+	sha256_private(firstHash, 32, secondHash);
+	for (uint i = 0; i < 4; ++i) payload[21 + i] = secondHash[i];
+	if (base58_pattern_matches_25(payload, data2, data1[0], data1[1], data1[3])) {
+		profanity_store_chain_match(id, hash160, pResult);
+	}
+}
+
+__kernel void profanity_batch_bitcoin_exact(
+		__global const point * const precomp,
+		__global const ulong4 * const secrets,
+		__global result * const pResult,
+		__constant const uchar * const data1,
+		__constant const uchar * const data2,
+		const ulong candidateCount) {
+	const size_t id = get_global_id(0);
+	if (id >= candidateCount) return;
+	point publicPoint;
+	if (!profanity_point_from_secret(precomp, secrets[id], &publicPoint)) return;
+	uchar hash160[20];
+	profanity_hash160(&publicPoint.x, &publicPoint.y, hash160);
+	if (bitcoin_bech32_pattern_matches(hash160, data2, data1[0], data1[1])) {
+		profanity_store_chain_match(id, hash160, pResult);
+	}
+}
+
 static inline int profanity_score_fn_matching(const uint * const address, __constant const uchar * const data1, __constant const uchar * const data2) {
 	int score = 0;
 

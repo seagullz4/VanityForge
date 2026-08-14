@@ -13,6 +13,7 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use sha3::Keccak256;
 use slip10::{BIP32Path, Curve, derive_key_from_path};
 use tiny_hderive::bip32::ExtendedPrivKey;
+use zeroize::Zeroize;
 
 const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BECH32_DATA: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -312,7 +313,21 @@ pub fn random_mnemonic_with<R>(rng: &mut R) -> Result<Mnemonic, String>
 where
     R: RngCore + CryptoRng,
 {
-    Mnemonic::generate_in_with(rng, Language::English, 12).map_err(|e| e.to_string())
+    let entropy = random_mnemonic_entropy_with(rng);
+    mnemonic_from_entropy(&entropy)
+}
+
+pub fn random_mnemonic_entropy_with<R>(rng: &mut R) -> [u8; 16]
+where
+    R: RngCore + CryptoRng,
+{
+    let mut entropy = [0_u8; 16];
+    rng.fill_bytes(&mut entropy);
+    entropy
+}
+
+pub fn mnemonic_from_entropy(entropy: &[u8; 16]) -> Result<Mnemonic, String> {
+    Mnemonic::from_entropy_in(Language::English, entropy).map_err(|e| e.to_string())
 }
 
 pub fn parse_mnemonic(words: &str) -> Result<Mnemonic, String> {
@@ -326,21 +341,35 @@ pub fn derive_from_mnemonic(
     network: Network,
     index: u32,
 ) -> Result<WalletMaterial, String> {
-    let seed = mnemonic.to_seed_normalized(passphrase);
+    let mut secret_bytes = derive_secret_from_mnemonic(mnemonic, passphrase, network, index)?;
+    let wallet = wallet_from_secret(&secret_bytes, network);
+    secret_bytes.zeroize();
+    wallet
+}
+
+pub fn derive_secret_from_mnemonic(
+    mnemonic: &Mnemonic,
+    passphrase: &str,
+    network: Network,
+    index: u32,
+) -> Result<[u8; 32], String> {
+    let mut seed = mnemonic.to_seed_normalized(passphrase);
     let path = network.path(index);
 
-    let secret_bytes = if network.family() == NetworkFamily::Solana {
-        let path = BIP32Path::from_str(&path).map_err(|e| format!("Solana 路径无效：{e}"))?;
-        derive_key_from_path(&seed, Curve::Ed25519, &path)
-            .map_err(|e| format!("Solana 私钥派生失败：{e}"))?
-            .key
-    } else {
-        let child = ExtendedPrivKey::derive(&seed, path.as_str())
-            .map_err(|e| format!("派生路径失败：{e:?}"))?;
-        child.secret()
-    };
-
-    wallet_from_secret(&secret_bytes, network)
+    let result = (|| {
+        if network.family() == NetworkFamily::Solana {
+            let path = BIP32Path::from_str(&path).map_err(|e| format!("Solana 路径无效：{e}"))?;
+            derive_key_from_path(&seed, Curve::Ed25519, &path)
+                .map(|key| key.key)
+                .map_err(|e| format!("Solana 私钥派生失败：{e}"))
+        } else {
+            ExtendedPrivKey::derive(&seed, path.as_str())
+                .map(|child| child.secret())
+                .map_err(|e| format!("派生路径失败：{e:?}"))
+        }
+    })();
+    seed.zeroize();
+    result
 }
 
 pub fn wallet_from_secret(
@@ -618,6 +647,14 @@ mod tests {
     }
 
     #[test]
+    fn mnemonic_entropy_round_trip_keeps_standard_words() {
+        let entropy = [7_u8; 16];
+        let mnemonic = mnemonic_from_entropy(&entropy).unwrap();
+        assert_eq!(mnemonic.word_count(), 12);
+        assert_eq!(mnemonic.to_entropy(), entropy);
+    }
+
+    #[test]
     fn validates_network_alphabets_and_probabilities() {
         assert!(Network::Tron.validate_pattern("T88", "8888").is_ok());
         assert!(Network::Tron.validate_pattern("", "0000").is_err());
@@ -633,6 +670,34 @@ mod tests {
         assert_eq!(Network::Ethereum.expected_attempts(3), 4096.0);
         assert_eq!(Network::Bitcoin.expected_attempts(3), 32768.0);
         assert_eq!(Network::Tron.expected_attempts(3), 195112.0);
+    }
+
+    #[test]
+    fn matches_prefix_after_each_network_fixed_marker() {
+        for network in Network::ALL {
+            let wallet = wallet_from_secret(&private_key_one(), network).unwrap();
+            let variable = wallet
+                .address
+                .strip_prefix(network.fixed_prefix())
+                .unwrap_or(&wallet.address);
+            let prefix: String = variable.chars().take(2).collect();
+            let suffix: String = variable
+                .chars()
+                .rev()
+                .take(2)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let pattern = network.validate_pattern(&prefix, &suffix).unwrap();
+
+            assert!(
+                matches_pattern(&wallet.address, network, &pattern),
+                "{} failed to match {prefix}...{suffix} in {}",
+                network.short_label(),
+                wallet.address
+            );
+        }
     }
 
     #[test]

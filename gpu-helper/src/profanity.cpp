@@ -37,6 +37,7 @@
 #define CL_DEVICE_PCI_SLOT_ID_NV 0x4009
 
 #include "Dispatcher.hpp"
+#include "BatchDispatcher.hpp"
 #include "ArgParser.hpp"
 #include "Mode.hpp"
 #include "Ed25519Dispatcher.hpp"
@@ -269,7 +270,7 @@ bool printResult(const cl_int err) {
 
 std::string getDeviceCacheFilename(cl_device_id & d, const size_t & inverseSize) {
 	const auto uniqueId = getUniqueDeviceIdentifier(d);
-	return g_strExecutableDir + "cache-opencl.v5." + toString(inverseSize) + "." + toString(uniqueId);
+	return g_strExecutableDir + "cache-opencl.v6." + toString(inverseSize) + "." + toString(uniqueId);
 }
 
 int main(int argc, char * * argv) {
@@ -313,6 +314,7 @@ int main(int argc, char * * argv) {
 		size_t inverseMultiple = 16384;
 		size_t deviceIndex = 0;
 		bool bMineContract = false;
+		bool bMnemonicBatch = false;
 		double maxSeconds = 0.0;
 
 		argp.addSwitch('h', "help", bHelp);
@@ -344,6 +346,7 @@ int main(int argc, char * * argv) {
 		argp.addSwitch('N', "network", strNetwork);
 		argp.addSwitch('p', "prefix", strPrefix);
 		argp.addSwitch('u', "suffix", strSuffix);
+		argp.addSwitch('B', "mnemonic-batch", bMnemonicBatch);
 
 		if (!argp.parse()) {
 			std::cout << "error: bad arguments, try again :<" << std::endl;
@@ -363,9 +366,12 @@ int main(int argc, char * * argv) {
 				const cl_ulong memory = clGetWrapper<cl_ulong>(clGetDeviceInfo, devices[i], CL_DEVICE_GLOBAL_MEM_SIZE);
 				const cl_uint computeUnits = clGetWrapper<cl_uint>(clGetDeviceInfo, devices[i], CL_DEVICE_MAX_COMPUTE_UNITS);
 				const std::string version = clGetWrapperString(clGetDeviceInfo, devices[i], CL_DEVICE_VERSION);
+				const cl_bool hostUnifiedMemory = clGetWrapper<cl_bool>(clGetDeviceInfo, devices[i], CL_DEVICE_HOST_UNIFIED_MEMORY);
+				const cl_uint maxClockMhz = clGetWrapper<cl_uint>(clGetDeviceInfo, devices[i], CL_DEVICE_MAX_CLOCK_FREQUENCY);
 				std::cout << "VANITY_DEVICE|" << i << "|" << name
 					<< "|" << vendor << "|" << memory << "|" << computeUnits
-					<< "|" << version << std::endl;
+					<< "|" << version << "|" << hostUnifiedMemory
+					<< "|" << maxClockMhz << std::endl;
 			}
 			return devices.empty() ? 1 : 0;
 		}
@@ -375,14 +381,21 @@ int main(int argc, char * * argv) {
 				std::cout << "error: prefix or suffix is required for a Solana search" << std::endl;
 				return 1;
 			}
-			std::string seedHex;
-			if (!std::getline(std::cin, seedHex) || seedHex.empty()) {
-				std::cout << "error: Solana search requires a seed on stdin" << std::endl;
-				return 1;
-			}
 			const std::vector<cl_device_id> devices = getAllDevices();
 			if (deviceIndex >= devices.size()) {
 				std::cerr << "error: GPU device index out of range" << std::endl;
+				return 1;
+			}
+			if (bMnemonicBatch) {
+				return runEd25519BatchSession(
+					devices[deviceIndex],
+					g_strExecutableDir,
+					strPrefix,
+					strSuffix);
+			}
+			std::string seedHex;
+			if (!std::getline(std::cin, seedHex) || seedHex.empty()) {
+				std::cout << "error: Solana search requires a seed on stdin" << std::endl;
 				return 1;
 			}
 			const int result = runEd25519Search(
@@ -433,12 +446,12 @@ int main(int argc, char * * argv) {
 			return 0;
 		}
 		
-		if (strPublicKey.length() == 0) {
+		if (!bMnemonicBatch && strPublicKey.length() == 0) {
 			std::cout << "error: this tool requires your public key to derive it's private key security" << std::endl;
 			return 1;
 		}
 
-		if (strPublicKey.length() != 128) {
+		if (!bMnemonicBatch && strPublicKey.length() != 128) {
 			std::cout << "error: public key must be 128 hexademical characters long" << std::endl;
 			return 1;
 		}
@@ -545,18 +558,17 @@ int main(int argc, char * * argv) {
 		std::cout << "  Building program..." << std::flush;
 		const std::string strBuildOptions = "-D PROFANITY_INVERSE_SIZE=" + toString(inverseSize) + " -D PROFANITY_MAX_SCORE=" + toString(PROFANITY_MAX_SCORE);
 		if (printResult(clBuildProgram(clProgram, vDevices.size(), vDevices.data(), strBuildOptions.c_str(), NULL, NULL))) {
-#ifdef PROFANITY_DEBUG
 			std::cout << std::endl;
 			std::cout << "build log:" << std::endl;
 
 			size_t sizeLog;
 			clGetProgramBuildInfo(clProgram, vDevices[0], CL_PROGRAM_BUILD_LOG, 0, NULL, &sizeLog);
-			char * const szLog = new char[sizeLog];
+			char * const szLog = new char[sizeLog + 1];
+			szLog[sizeLog] = '\0';
 			clGetProgramBuildInfo(clProgram, vDevices[0], CL_PROGRAM_BUILD_LOG, sizeLog, szLog, NULL);
 
 			std::cout << szLog << std::endl;
 			delete[] szLog;
-#endif
 			return 1;
 		}
 
@@ -581,6 +593,12 @@ int main(int argc, char * * argv) {
 		}
 
 		std::cout << std::endl;
+		if (bMnemonicBatch) {
+			const int batchResult = runSecpBatchSession(vDevices[0], clContext, clProgram, mode);
+			clReleaseProgram(clProgram);
+			clReleaseContext(clContext);
+			return batchResult;
+		}
 
 		Dispatcher d(clContext, clProgram, mode, worksizeMax == 0 ? inverseSize * inverseMultiple : worksizeMax, inverseSize, inverseMultiple, 0, strPublicKey, maxSeconds);
 		for (auto & i : vDevices) {

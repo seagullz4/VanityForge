@@ -18,4 +18,10 @@ int runEd25519Search(
     double maxSeconds,
     bool benchmark);
 
+int runEd25519BatchSession(
+    cl_device_id device,
+    const std::string & executableDirectory,
+    const std::string & prefix,
+    const std::string & suffix);
+
 #endif

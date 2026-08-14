@@ -2,7 +2,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::Sender,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -10,13 +10,16 @@ use std::{
 
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{
-    Network, VanityPattern, benchmark_secret, derive_from_mnemonic, matches_pattern,
-    parse_mnemonic, random_mnemonic_with, random_secret_with, secret_matches_pattern,
+    Network, NetworkFamily, VanityPattern, benchmark_secret, derive_from_mnemonic,
+    derive_secret_from_mnemonic, matches_pattern, mnemonic_from_entropy, parse_mnemonic,
+    random_mnemonic_entropy_with, random_mnemonic_with, random_secret_with, secret_matches_pattern,
     wallet_from_secret,
 };
+
+const MNEMONIC_GPU_BATCH_SIZE: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComputeBackend {
@@ -54,12 +57,16 @@ impl SearchMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::PrivateKey => "高速生成独立密钥，只筛选当前网络地址。",
-            Self::NewMnemonic => "生成新的 12 词助记词，检查标准路径 Index 0。",
+            Self::NewMnemonic => "生成新的 12 词助记词，可指定 GPU 筛选标准路径 Index 0。",
             Self::ExistingMnemonic => "保留现有助记词，扫描指定网络的地址索引。",
         }
     }
 
     pub fn supports_threads(self) -> bool {
+        self != Self::ExistingMnemonic
+    }
+
+    pub fn supports_gpu(self) -> bool {
         self != Self::ExistingMnemonic
     }
 }
@@ -118,6 +125,7 @@ pub enum BenchmarkEvent {
         attempts: u64,
         elapsed_seconds: f64,
         rate: f64,
+        gpu_filter_rate: Option<f64>,
     },
     Error(String),
 }
@@ -132,17 +140,277 @@ impl SearchHandle {
     }
 }
 
+struct MnemonicCandidate {
+    entropy: [u8; 16],
+    secret: [u8; 32],
+}
+
+impl Drop for MnemonicCandidate {
+    fn drop(&mut self) {
+        self.entropy.zeroize();
+        self.secret.zeroize();
+    }
+}
+
+fn spawn_mnemonic_candidate_workers(
+    network: Network,
+    passphrase: String,
+    threads: usize,
+    stop: Arc<AtomicBool>,
+) -> Receiver<Result<MnemonicCandidate, String>> {
+    let (candidate_tx, candidate_rx) = mpsc::sync_channel(MNEMONIC_GPU_BATCH_SIZE * 2);
+    for _ in 0..threads.max(1) {
+        let candidate_tx = candidate_tx.clone();
+        let passphrase = Zeroizing::new(passphrase.clone());
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let mut rng = StdRng::from_entropy();
+            while !stop.load(Ordering::Relaxed) {
+                let entropy = random_mnemonic_entropy_with(&mut rng);
+                let mnemonic = match mnemonic_from_entropy(&entropy) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = candidate_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let secret =
+                    match derive_secret_from_mnemonic(&mnemonic, passphrase.as_str(), network, 0) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            let _ = candidate_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                let candidate = MnemonicCandidate { entropy, secret };
+                if candidate_tx.send(Ok(candidate)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    drop(candidate_tx);
+    candidate_rx
+}
+
+fn collect_mnemonic_batch(
+    receiver: &Receiver<Result<MnemonicCandidate, String>>,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<MnemonicCandidate>>, String> {
+    let mut batch = Vec::with_capacity(MNEMONIC_GPU_BATCH_SIZE);
+    while batch.len() < MNEMONIC_GPU_BATCH_SIZE {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(candidate)) => batch.push(candidate),
+            Ok(Err(error)) => return Err(error),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("助记词候选生成线程意外结束".into());
+            }
+        }
+    }
+    Ok(Some(batch))
+}
+
+fn filter_mnemonic_batch(
+    session: &mut crate::gpu::MnemonicBatchSession,
+    batch: &[MnemonicCandidate],
+) -> Result<Option<usize>, String> {
+    let mut secrets: Vec<[u8; 32]> = batch.iter().map(|candidate| candidate.secret).collect();
+    let result = session.filter(&secrets);
+    secrets.zeroize();
+    result
+}
+
+fn spawn_new_mnemonic_gpu_search(
+    config: SearchConfig,
+    stop: Arc<AtomicBool>,
+    tx: Sender<SearchEvent>,
+) {
+    thread::spawn(move || {
+        if let Err(error) = run_new_mnemonic_gpu_search(&config, stop.clone(), tx.clone())
+            && !stop.load(Ordering::Relaxed)
+        {
+            stop.store(true, Ordering::Relaxed);
+            let _ = tx.send(SearchEvent::Error(error));
+        }
+    });
+}
+
+fn run_new_mnemonic_gpu_search(
+    config: &SearchConfig,
+    stop: Arc<AtomicBool>,
+    tx: Sender<SearchEvent>,
+) -> Result<(), String> {
+    let receiver = spawn_mnemonic_candidate_workers(
+        config.network,
+        config.passphrase.clone(),
+        config.threads,
+        stop.clone(),
+    );
+    let mut session = crate::gpu::MnemonicBatchSession::start(
+        config.network,
+        &config.pattern,
+        config.gpu_device,
+    )?;
+    let started = Instant::now();
+    let mut attempts = 0_u64;
+
+    while !stop.load(Ordering::Relaxed) {
+        let Some(batch) = collect_mnemonic_batch(&receiver, &stop)? else {
+            return Ok(());
+        };
+        let match_index = filter_mnemonic_batch(&mut session, &batch)?;
+        attempts += batch.len() as u64;
+        let elapsed = started.elapsed().as_secs_f64();
+        let rate = attempts as f64 / elapsed.max(0.001);
+
+        if let Some(index) = match_index {
+            let candidate = batch
+                .get(index)
+                .ok_or_else(|| "GPU 返回的助记词候选索引越界".to_string())?;
+            let mnemonic = mnemonic_from_entropy(&candidate.entropy)?;
+            let mut verified_secret =
+                derive_secret_from_mnemonic(&mnemonic, &config.passphrase, config.network, 0)?;
+            if verified_secret != candidate.secret {
+                verified_secret.zeroize();
+                return Err("GPU 候选对应的助记词私钥复核失败，已拒绝导出".into());
+            }
+            let wallet = wallet_from_secret(&verified_secret, config.network);
+            verified_secret.zeroize();
+            let wallet = wallet?;
+            if !matches_pattern(&wallet.address, config.network, &config.pattern) {
+                return Err("GPU 助记词命中结果未通过 Rust 地址复核，已拒绝导出".into());
+            }
+            let words = mnemonic.to_string();
+            if !stop.swap(true, Ordering::SeqCst) {
+                let result = build_result(
+                    config.network,
+                    &config.pattern,
+                    wallet,
+                    Some(words),
+                    Some(config.network.path(0)),
+                    Some(0),
+                    ResultStats {
+                        attempts,
+                        elapsed_seconds: elapsed,
+                        compute_backend: &format!(
+                            "GPU / OpenCL 混合 · CPU BIP39 · GPU {}",
+                            config.gpu_device
+                        ),
+                        rate_override: Some(rate),
+                    },
+                );
+                let _ = tx.send(SearchEvent::Found(Box::new(result)));
+            }
+            return Ok(());
+        }
+
+        let _ = tx.send(SearchEvent::Progress {
+            attempts,
+            rate,
+            elapsed_seconds: elapsed,
+        });
+    }
+    Ok(())
+}
+
+fn mnemonic_gpu_benchmark_pattern(network: Network) -> VanityPattern {
+    let suffix = match network.family() {
+        NetworkFamily::Evm => "000000000000",
+        NetworkFamily::BitcoinSegwit => "qqqqqqqqqqqq",
+        NetworkFamily::Tron | NetworkFamily::Base58P2pkh | NetworkFamily::Solana => "111111111111",
+    };
+    VanityPattern {
+        prefix: String::new(),
+        suffix: suffix.into(),
+    }
+}
+
+fn spawn_new_mnemonic_gpu_benchmark(
+    network: Network,
+    threads: usize,
+    gpu_device: usize,
+    stop: Arc<AtomicBool>,
+    tx: Sender<BenchmarkEvent>,
+) {
+    thread::spawn(move || {
+        if let Err(error) =
+            run_new_mnemonic_gpu_benchmark(network, threads, gpu_device, stop.clone(), tx.clone())
+            && !stop.load(Ordering::Relaxed)
+        {
+            stop.store(true, Ordering::Relaxed);
+            let _ = tx.send(BenchmarkEvent::Error(error));
+        }
+    });
+}
+
+fn run_new_mnemonic_gpu_benchmark(
+    network: Network,
+    threads: usize,
+    gpu_device: usize,
+    stop: Arc<AtomicBool>,
+    tx: Sender<BenchmarkEvent>,
+) -> Result<(), String> {
+    let pattern = mnemonic_gpu_benchmark_pattern(network);
+    let receiver = spawn_mnemonic_candidate_workers(network, String::new(), threads, stop.clone());
+    let mut session = crate::gpu::MnemonicBatchSession::start(network, &pattern, gpu_device)?;
+
+    let Some(warmup) = collect_mnemonic_batch(&receiver, &stop)? else {
+        return Ok(());
+    };
+    let _ = filter_mnemonic_batch(&mut session, &warmup)?;
+    drop(warmup);
+
+    let started = Instant::now();
+    let duration = Duration::from_millis(1_500);
+    let mut attempts = 0_u64;
+    let mut gpu_filter_seconds = 0.0_f64;
+    while started.elapsed() < duration && !stop.load(Ordering::Relaxed) {
+        let Some(batch) = collect_mnemonic_batch(&receiver, &stop)? else {
+            return Ok(());
+        };
+        let gpu_started = Instant::now();
+        let _ = filter_mnemonic_batch(&mut session, &batch)?;
+        gpu_filter_seconds += gpu_started.elapsed().as_secs_f64();
+        attempts += batch.len() as u64;
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let elapsed_seconds = started.elapsed().as_secs_f64();
+    let rate = attempts as f64 / elapsed_seconds.max(0.001);
+    let _ = tx.send(BenchmarkEvent::Complete {
+        attempts,
+        elapsed_seconds,
+        rate,
+        gpu_filter_rate: (gpu_filter_seconds > 0.0).then_some(attempts as f64 / gpu_filter_seconds),
+    });
+    Ok(())
+}
+
 pub fn spawn_search(config: SearchConfig, tx: Sender<SearchEvent>) -> SearchHandle {
     let stop = Arc::new(AtomicBool::new(false));
 
     if config.backend == ComputeBackend::Gpu {
-        crate::gpu::spawn_search(
-            config.network,
-            config.pattern,
-            config.gpu_device,
-            stop.clone(),
-            tx,
-        );
+        match config.mode {
+            SearchMode::PrivateKey => crate::gpu::spawn_search(
+                config.network,
+                config.pattern,
+                config.gpu_device,
+                stop.clone(),
+                tx,
+            ),
+            SearchMode::NewMnemonic => spawn_new_mnemonic_gpu_search(config, stop.clone(), tx),
+            SearchMode::ExistingMnemonic => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = tx.send(SearchEvent::Error(
+                    "已有助记词索引扫描暂不支持 GPU 后端".into(),
+                ));
+            }
+        }
         return SearchHandle { stop };
     }
 
@@ -347,7 +615,20 @@ pub fn spawn_benchmark(
     let stop = Arc::new(AtomicBool::new(false));
 
     if backend == ComputeBackend::Gpu {
-        crate::gpu::spawn_benchmark(network, gpu_device, stop.clone(), tx);
+        match mode {
+            SearchMode::PrivateKey => {
+                crate::gpu::spawn_benchmark(network, gpu_device, stop.clone(), tx)
+            }
+            SearchMode::NewMnemonic => {
+                spawn_new_mnemonic_gpu_benchmark(network, threads, gpu_device, stop.clone(), tx)
+            }
+            SearchMode::ExistingMnemonic => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = tx.send(BenchmarkEvent::Error(
+                    "已有助记词索引扫描暂不支持 GPU 测速".into(),
+                ));
+            }
+        }
         return SearchHandle { stop };
     }
 
@@ -441,6 +722,7 @@ pub fn spawn_benchmark(
                 attempts: count,
                 elapsed_seconds,
                 rate: count as f64 / elapsed_seconds.max(0.001),
+                gpu_filter_rate: None,
             });
         });
     }
@@ -558,6 +840,45 @@ mod tests {
             match rx.recv_timeout(remaining) {
                 Ok(SearchEvent::Found(result)) => {
                     assert!(result.address.ends_with('a'));
+                    assert_eq!(result.secret_key_hex.len(), 64);
+                    break;
+                }
+                Ok(SearchEvent::Progress { .. }) => {}
+                Ok(other) => panic!("unexpected event: {other:?}"),
+                Err(error) => panic!("search timed out: {error}"),
+            }
+        }
+        handle.cancel();
+    }
+
+    #[test]
+    fn private_key_search_emits_a_prefix_matching_result() {
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_search(
+            SearchConfig {
+                mode: SearchMode::PrivateKey,
+                network: Network::Ethereum,
+                pattern: VanityPattern {
+                    prefix: "a".into(),
+                    suffix: String::new(),
+                },
+                threads: 1,
+                mnemonic: String::new(),
+                passphrase: String::new(),
+                start_index: 0,
+                max_index: 0,
+                backend: ComputeBackend::Cpu,
+                gpu_device: 0,
+            },
+            tx,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(SearchEvent::Found(result)) => {
+                    assert!(result.address[2..].starts_with('a'));
                     assert_eq!(result.secret_key_hex.len(), 64);
                     break;
                 }

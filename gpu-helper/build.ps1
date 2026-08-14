@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force $bin | Out-Null
 $command = "call `"$vcvars`" >nul && " +
     "lib /nologo /def:`"$root\OpenCL.def`" /machine:x64 /out:`"$bin\OpenCL.lib`" && " +
     "cl /nologo /std:c++20 /EHsc /O2 /DNDEBUG /DNOMINMAX /DCL_TARGET_OPENCL_VERSION=120 /I`"$include`" " +
-    "`"$root\src\Dispatcher.cpp`" `"$root\src\Ed25519Dispatcher.cpp`" `"$root\src\Mode.cpp`" `"$root\src\precomp.cpp`" " +
+    "`"$root\src\BatchDispatcher.cpp`" `"$root\src\Dispatcher.cpp`" `"$root\src\Ed25519Dispatcher.cpp`" `"$root\src\Mode.cpp`" `"$root\src\precomp.cpp`" " +
     "`"$root\src\profanity.cpp`" `"$root\src\SpeedSample.cpp`" " +
     "/Fo$bin\ /Fe:`"$bin\vanity-gpu-helper.exe`" /link /LIBPATH:`"$bin`" OpenCL.lib Ws2_32.lib"
 

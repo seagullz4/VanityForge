@@ -68,6 +68,33 @@ std::vector<cl_uchar> encodePattern(const std::string & prefix, const std::strin
     return output;
 }
 
+bool readSeedBatch(std::vector<cl_uchar> &seeds, size_t &candidateCount) {
+    std::string header;
+    while (std::getline(std::cin, header)) {
+        if (header.empty()) continue;
+        const std::string prefix = "VANITY_BATCH ";
+        if (header.rfind(prefix, 0) != 0) {
+            throw std::runtime_error("invalid Ed25519 batch header");
+        }
+        candidateCount = std::stoull(header.substr(prefix.size()));
+        if (candidateCount == 0 || candidateCount > 16384) {
+            throw std::runtime_error("Ed25519 batch candidate count must be between 1 and 16384");
+        }
+        seeds.clear();
+        seeds.reserve(candidateCount * 32);
+        for (size_t i = 0; i < candidateCount; ++i) {
+            std::string line;
+            if (!std::getline(std::cin, line)) {
+                throw std::runtime_error("Ed25519 batch ended before all seeds were received");
+            }
+            const auto seed = parseHex32(line);
+            seeds.insert(seeds.end(), seed.begin(), seed.end());
+        }
+        return true;
+    }
+    return false;
+}
+
 std::string toHex(const cl_uchar * bytes, size_t length) {
     std::ostringstream stream;
     stream << std::hex << std::setfill('0');
@@ -186,5 +213,115 @@ int runEd25519Search(
     clReleaseCommandQueue(queue);
     clReleaseContext(context);
     std::fill(seed.begin(), seed.end(), 0);
+    return 0;
+}
+
+int runEd25519BatchSession(
+        cl_device_id device,
+        const std::string & executableDirectory,
+        const std::string & prefix,
+        const std::string & suffix) {
+    const auto pattern = encodePattern(prefix, suffix);
+    cl_int error = CL_SUCCESS;
+    cl_context context = clCreateContext(nullptr, 1, &device, nullptr, nullptr, &error);
+    throwOnError("creating Ed25519 batch context", error);
+    cl_command_queue queue = clCreateCommandQueue(context, device, 0, &error);
+    throwOnError("creating Ed25519 batch queue", error);
+
+    const std::string math = readTextFile(executableDirectory + "ed25519_math.cl");
+    const std::string search = readTextFile(executableDirectory + "ed25519_search.cl");
+    const char *sources[] = { math.c_str(), search.c_str() };
+    cl_program program = clCreateProgramWithSource(context, 2, sources, nullptr, &error);
+    throwOnError("creating Ed25519 batch program", error);
+    error = clBuildProgram(program, 1, &device, "", nullptr, nullptr);
+    if (error != CL_SUCCESS) {
+        size_t logSize = 0;
+        clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &logSize);
+        std::vector<char> log(logSize + 1, 0);
+        clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, logSize, log.data(), nullptr);
+        throw std::runtime_error("building Ed25519 batch program failed: " + std::string(log.data()));
+    }
+    cl_kernel kernel = clCreateKernel(program, "vanity_ed25519_batch_search", &error);
+    throwOnError("creating Ed25519 batch kernel", error);
+    cl_mem patternBuffer = clCreateBuffer(
+        context,
+        CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+        pattern.size(),
+        const_cast<cl_uchar *>(pattern.data()),
+        &error);
+    throwOnError("creating Ed25519 batch pattern buffer", error);
+    const auto precomputed = readBinaryFile(executableDirectory + "ed25519_precomp.bin");
+    cl_mem precomputedBuffer = clCreateBuffer(
+        context,
+        CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+        precomputed.size(),
+        const_cast<char *>(precomputed.data()),
+        &error);
+    throwOnError("creating Ed25519 batch precomputed buffer", error);
+    const cl_uchar prefixLength = static_cast<cl_uchar>(prefix.size());
+    const cl_uchar suffixLength = static_cast<cl_uchar>(suffix.size());
+    throwOnError("setting Ed25519 batch pattern argument", clSetKernelArg(kernel, 2, sizeof(patternBuffer), &patternBuffer));
+    throwOnError("setting Ed25519 batch prefix argument", clSetKernelArg(kernel, 3, sizeof(prefixLength), &prefixLength));
+    throwOnError("setting Ed25519 batch suffix argument", clSetKernelArg(kernel, 4, sizeof(suffixLength), &suffixLength));
+    throwOnError("setting Ed25519 batch precomputed argument", clSetKernelArg(kernel, 5, sizeof(precomputedBuffer), &precomputedBuffer));
+
+    std::vector<cl_uchar> seeds;
+    size_t candidateCount = 0;
+    while (readSeedBatch(seeds, candidateCount)) {
+        EdResult result = {};
+        cl_mem seedBuffer = clCreateBuffer(
+            context,
+            CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+            seeds.size(),
+            seeds.data(),
+            &error);
+        throwOnError("creating Ed25519 batch seed buffer", error);
+        cl_mem resultBuffer = clCreateBuffer(
+            context,
+            CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+            sizeof(result),
+            &result,
+            &error);
+        throwOnError("creating Ed25519 batch result buffer", error);
+        const cl_ulong count = static_cast<cl_ulong>(candidateCount);
+        throwOnError("setting Ed25519 batch seed argument", clSetKernelArg(kernel, 0, sizeof(seedBuffer), &seedBuffer));
+        throwOnError("setting Ed25519 batch count argument", clSetKernelArg(kernel, 1, sizeof(count), &count));
+        throwOnError("setting Ed25519 batch result argument", clSetKernelArg(kernel, 6, sizeof(resultBuffer), &resultBuffer));
+        const size_t globalSize = candidateCount;
+        throwOnError(
+            "running Ed25519 batch kernel",
+            clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &globalSize, nullptr, 0, nullptr, nullptr));
+        throwOnError(
+            "reading Ed25519 batch result",
+            clEnqueueReadBuffer(queue, resultBuffer, CL_TRUE, 0, sizeof(result), &result, 0, nullptr, nullptr));
+        const long long matchIndex = result.found == 0
+            ? -1
+            : static_cast<long long>(result.index);
+        std::cout << "VANITY_BATCH_RESULT attempts=" << candidateCount
+                  << " index=" << matchIndex << std::endl;
+        std::fill(seeds.begin(), seeds.end(), 0);
+        throwOnError(
+            "clearing Ed25519 batch seed buffer",
+            clEnqueueWriteBuffer(
+                queue,
+                seedBuffer,
+                CL_TRUE,
+                0,
+                seeds.size(),
+                seeds.data(),
+                0,
+                nullptr,
+                nullptr));
+        clReleaseMemObject(resultBuffer);
+        clReleaseMemObject(seedBuffer);
+    }
+
+    std::fill(seeds.begin(), seeds.end(), 0);
+    clReleaseMemObject(precomputedBuffer);
+    clReleaseMemObject(patternBuffer);
+    clReleaseKernel(kernel);
+    clReleaseProgram(program);
+    clReleaseCommandQueue(queue);
+    clReleaseContext(context);
     return 0;
 }

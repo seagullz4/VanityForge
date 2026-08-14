@@ -15,7 +15,7 @@ use std::{
 use crypto::{Network, NetworkFamily};
 use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, Id, Layout, ProgressBar, RichText,
-    Sense, Stroke, Vec2,
+    Sense, Stroke, Theme, ThemePreference, Vec2,
 };
 use gpu::GpuDevice;
 use search::{
@@ -23,21 +23,65 @@ use search::{
     SearchResult,
 };
 
-const BG: Color32 = Color32::from_rgb(13, 17, 21);
-const SIDEBAR: Color32 = Color32::from_rgb(17, 22, 27);
-const PANEL: Color32 = Color32::from_rgb(23, 29, 35);
-const PANEL_ALT: Color32 = Color32::from_rgb(29, 36, 43);
-const PANEL_HOVER: Color32 = Color32::from_rgb(37, 45, 53);
-const ACCENT: Color32 = Color32::from_rgb(41, 203, 158);
-const ACCENT_BRIGHT: Color32 = Color32::from_rgb(67, 226, 181);
-const BLUE: Color32 = Color32::from_rgb(80, 159, 224);
-const WARNING: Color32 = Color32::from_rgb(239, 182, 73);
-const DANGER: Color32 = Color32::from_rgb(218, 92, 103);
-const TEXT: Color32 = Color32::from_rgb(231, 237, 242);
-const MUTED: Color32 = Color32::from_rgb(145, 158, 170);
-const BORDER: Color32 = Color32::from_rgb(43, 52, 61);
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color32,
+    sidebar: Color32,
+    panel: Color32,
+    panel_alt: Color32,
+    panel_hover: Color32,
+    result_panel: Color32,
+    error_panel: Color32,
+    accent: Color32,
+    accent_bright: Color32,
+    blue: Color32,
+    warning: Color32,
+    danger: Color32,
+    text: Color32,
+    muted: Color32,
+    border: Color32,
+    error_text: Color32,
+}
 
-type BenchmarkKey = (Network, SearchMode, ComputeBackend, usize);
+const DARK: Palette = Palette {
+    bg: Color32::from_rgb(13, 17, 21),
+    sidebar: Color32::from_rgb(17, 22, 27),
+    panel: Color32::from_rgb(23, 29, 35),
+    panel_alt: Color32::from_rgb(29, 36, 43),
+    panel_hover: Color32::from_rgb(37, 45, 53),
+    result_panel: Color32::from_rgb(20, 41, 36),
+    error_panel: Color32::from_rgb(65, 32, 38),
+    accent: Color32::from_rgb(41, 203, 158),
+    accent_bright: Color32::from_rgb(67, 226, 181),
+    blue: Color32::from_rgb(80, 159, 224),
+    warning: Color32::from_rgb(239, 182, 73),
+    danger: Color32::from_rgb(218, 92, 103),
+    text: Color32::from_rgb(231, 237, 242),
+    muted: Color32::from_rgb(145, 158, 170),
+    border: Color32::from_rgb(43, 52, 61),
+    error_text: Color32::from_rgb(255, 184, 191),
+};
+
+const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(245, 247, 249),
+    sidebar: Color32::from_rgb(234, 239, 242),
+    panel: Color32::from_rgb(255, 255, 255),
+    panel_alt: Color32::from_rgb(237, 242, 245),
+    panel_hover: Color32::from_rgb(224, 233, 238),
+    result_panel: Color32::from_rgb(232, 248, 242),
+    error_panel: Color32::from_rgb(255, 235, 238),
+    accent: Color32::from_rgb(0, 132, 98),
+    accent_bright: Color32::from_rgb(0, 104, 80),
+    blue: Color32::from_rgb(35, 105, 178),
+    warning: Color32::from_rgb(168, 101, 0),
+    danger: Color32::from_rgb(188, 51, 68),
+    text: Color32::from_rgb(29, 39, 48),
+    muted: Color32::from_rgb(91, 104, 115),
+    border: Color32::from_rgb(202, 212, 219),
+    error_text: Color32::from_rgb(139, 34, 48),
+};
+
+type BenchmarkKey = (Network, SearchMode, ComputeBackend, usize, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComputePreference {
@@ -59,11 +103,15 @@ impl ComputePreference {
 }
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/vanityforge.png"))
+        .expect("embedded application icon must be a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("靓址工坊 VanityForge")
-            .with_inner_size([1220.0, 820.0])
-            .with_min_inner_size([980.0, 680.0]),
+            .with_inner_size([1280.0, 880.0])
+            .with_min_inner_size([720.0, 560.0])
+            .with_icon(icon)
+            .with_maximized(true),
         ..Default::default()
     };
 
@@ -90,6 +138,7 @@ struct VanityApp {
     gpu_probe_receiver: Option<Receiver<Result<Vec<GpuDevice>, String>>>,
     gpu_status: String,
     task_backend: ComputeBackend,
+    theme_preference: ThemePreference,
 
     running: bool,
     attempts: u64,
@@ -109,11 +158,24 @@ struct VanityApp {
 
     export_password: String,
     export_status: Option<String>,
+    saved_wallets: Vec<autosave::SavedWallet>,
+    selected_saved: Option<usize>,
+    confirm_delete: bool,
 }
 
 impl VanityApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_style(&cc.egui_ctx);
+        let (saved_wallets, saved_status) = match autosave::load_saved() {
+            Ok(saved) => {
+                let status =
+                    (!saved.is_empty()).then(|| format!("已载入 {} 条自动保存记录", saved.len()));
+                (saved, status)
+            }
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let result = saved_wallets.first().map(|saved| saved.result.clone());
+        let selected_saved = (!saved_wallets.is_empty()).then_some(0);
         let (gpu_tx, gpu_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = gpu_tx.send(gpu::detect_devices());
@@ -134,13 +196,14 @@ impl VanityApp {
             gpu_probe_receiver: Some(gpu_rx),
             gpu_status: "正在检测 OpenCL 计算设备".into(),
             task_backend: ComputeBackend::Cpu,
+            theme_preference: ThemePreference::System,
             running: false,
             attempts: 0,
             rate: 0.0,
             elapsed_seconds: 0.0,
             status: "准备就绪".into(),
             error: None,
-            result: None,
+            result,
             receiver: None,
             handle: None,
             benchmarking: false,
@@ -149,24 +212,30 @@ impl VanityApp {
             benchmark_rates: HashMap::new(),
             benchmark_status: None,
             export_password: String::new(),
-            export_status: None,
+            export_status: saved_status,
+            saved_wallets,
+            selected_saved,
+            confirm_delete: false,
         }
     }
 
     fn current_benchmark_key(&self) -> BenchmarkKey {
         let backend = self.active_backend();
-        let workload = if backend == ComputeBackend::Gpu {
+        let gpu_device = if backend == ComputeBackend::Gpu {
             self.selected_gpu_index()
-        } else if self.mode.supports_threads() {
+        } else {
+            0
+        };
+        let threads = if self.mode.supports_threads() {
             self.threads
         } else {
             1
         };
-        (self.network, self.mode, backend, workload)
+        (self.network, self.mode, backend, gpu_device, threads)
     }
 
     fn gpu_supported_for_task(&self) -> bool {
-        self.mode == SearchMode::PrivateKey
+        self.mode.supports_gpu()
             && gpu::supports_network(self.network)
             && !self.gpu_devices.is_empty()
     }
@@ -195,16 +264,117 @@ impl VanityApp {
             .unwrap_or(0)
     }
 
+    fn gpu_device_selector(&mut self, ui: &mut egui::Ui) {
+        field_label(ui, "GPU 设备");
+        let selected_text = self
+            .gpu_devices
+            .get(self.selected_gpu)
+            .map(|device| {
+                format!(
+                    "GPU {} · {}",
+                    device.index,
+                    compact_device_name(&device.name, 26)
+                )
+            })
+            .unwrap_or_else(|| "正在检测设备".into());
+        egui::ComboBox::from_id_salt("gpu_selector")
+            .selected_text(selected_text)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (position, device) in self.gpu_devices.iter().enumerate() {
+                    let memory_gib = device.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    ui.selectable_value(
+                        &mut self.selected_gpu,
+                        position,
+                        format!(
+                            "GPU {} · {} · {:.1} GiB · {} CU",
+                            device.index, device.name, memory_gib, device.compute_units
+                        ),
+                    );
+                }
+            });
+    }
+
+    fn network_selector(&mut self, ui: &mut egui::Ui) {
+        field_label(ui, "网络");
+        egui::ComboBox::from_id_salt("network_selector")
+            .selected_text(format!(
+                "{}  ·  {}",
+                self.network.short_label(),
+                self.network.label()
+            ))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                network_group(ui, "EVM 网络", NetworkFamily::Evm, &mut self.network);
+                ui.separator();
+                network_group(ui, "TRON", NetworkFamily::Tron, &mut self.network);
+                network_group(
+                    ui,
+                    "Bitcoin",
+                    NetworkFamily::BitcoinSegwit,
+                    &mut self.network,
+                );
+                network_group(
+                    ui,
+                    "Litecoin / Dogecoin",
+                    NetworkFamily::Base58P2pkh,
+                    &mut self.network,
+                );
+                network_group(ui, "Ed25519 网络", NetworkFamily::Solana, &mut self.network);
+            });
+    }
+
+    fn prefix_field(&mut self, ui: &mut egui::Ui) -> bool {
+        field_label(ui, "自定义前缀");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.prefix)
+                .hint_text("例如 888")
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    }
+
+    fn suffix_field(&mut self, ui: &mut egui::Ui) -> bool {
+        field_label(ui, "指定尾号");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.suffix)
+                .hint_text("例如 888")
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    }
+
+    fn compute_preference_selector(&mut self, ui: &mut egui::Ui) {
+        field_label(ui, "计算策略");
+        ui.horizontal_wrapped(|ui| {
+            for preference in ComputePreference::ALL {
+                ui.selectable_value(&mut self.compute_preference, preference, preference.label());
+            }
+        });
+    }
+
+    fn thread_selector(&mut self, ui: &mut egui::Ui, label: &str) {
+        field_label(ui, label);
+        ui.add(egui::Slider::new(&mut self.threads, 1..=num_cpus::get().max(1)).suffix(" 线程"));
+    }
+
     fn compute_note(&self) -> String {
         if self.active_backend() == ComputeBackend::Gpu {
             return self
                 .gpu_devices
                 .get(self.selected_gpu)
                 .map(|device| {
-                    format!(
-                        "GPU {} · {} · {} CU",
-                        device.index, device.name, device.compute_units
-                    )
+                    if self.mode == SearchMode::NewMnemonic {
+                        format!(
+                            "GPU {} · {} · CPU {} 线程派生 + GPU 地址筛选",
+                            device.index, device.name, self.threads
+                        )
+                    } else {
+                        format!(
+                            "GPU {} · {} · {} CU",
+                            device.index, device.name, device.compute_units
+                        )
+                    }
                 })
                 .unwrap_or_else(|| "GPU 加速 · OpenCL".into());
         }
@@ -212,8 +382,8 @@ impl VanityApp {
             if self.gpu_devices.is_empty() {
                 return "未发现可用 GPU，已回落 CPU".into();
             }
-            if self.mode != SearchMode::PrivateKey {
-                return "助记词派生保持 CPU，确保标准路径一致".into();
+            if !self.mode.supports_gpu() {
+                return "已有助记词索引扫描保持 CPU，以维持顺序索引语义".into();
             }
         }
         format!("CPU · {} 线程", self.threads)
@@ -223,22 +393,10 @@ impl VanityApp {
         if self.rate > 0.0 && self.running {
             return Some(self.rate);
         }
-        let benchmark_rate = self
-            .benchmark_rates
+        self.benchmark_rates
             .get(&self.current_benchmark_key())
             .copied()
-            .filter(|rate| *rate > 0.0);
-        benchmark_rate.or_else(|| {
-            let result_matches_backend = self.result.as_ref().is_some_and(|result| {
-                let backend = if result.compute_backend.starts_with("GPU") {
-                    ComputeBackend::Gpu
-                } else {
-                    ComputeBackend::Cpu
-                };
-                backend == self.active_backend()
-            });
-            (result_matches_backend && self.rate > 0.0).then_some(self.rate)
-        })
+            .filter(|rate| *rate > 0.0)
     }
 
     fn normalized_pattern_len(&self) -> usize {
@@ -262,9 +420,7 @@ impl VanityApp {
     }
 
     fn reset_task_state(&mut self) {
-        self.result = None;
         self.error = None;
-        self.export_status = None;
         self.attempts = 0;
         self.rate = 0.0;
         self.elapsed_seconds = 0.0;
@@ -273,7 +429,7 @@ impl VanityApp {
 
     fn start_search(&mut self) {
         self.error = None;
-        self.export_status = None;
+        self.confirm_delete = false;
 
         let pattern = match self.network.validate_pattern(&self.prefix, &self.suffix) {
             Ok(value) => value,
@@ -311,7 +467,6 @@ impl VanityApp {
         self.attempts = 0;
         self.rate = 0.0;
         self.elapsed_seconds = 0.0;
-        self.result = None;
         self.status = format!("正在使用 {} 生成候选地址", self.task_backend.label());
     }
 
@@ -340,8 +495,13 @@ impl VanityApp {
         self.benchmark_receiver = Some(rx);
         self.benchmarking = true;
         self.benchmark_status = Some(format!(
-            "正在测算 {} 速度，首次 GPU 测速需要编译内核",
-            self.task_backend.label()
+            "正在测算 {}{}，首次 GPU 测速需要编译内核",
+            self.task_backend.label(),
+            if self.task_backend == ComputeBackend::Gpu && self.mode == SearchMode::NewMnemonic {
+                " Web3 完整流水线与 GPU 筛选速度"
+            } else {
+                " 速度"
+            }
         ));
         self.error = None;
     }
@@ -351,27 +511,18 @@ impl VanityApp {
             && let Ok(result) = receiver.try_recv()
         {
             match result {
-                Ok(mut devices) => {
-                    devices.sort_by_key(|device| {
-                        let vendor = device.vendor.to_ascii_lowercase();
-                        if vendor.contains("nvidia") {
-                            0
-                        } else if vendor.contains("amd") || vendor.contains("advanced micro") {
-                            1
-                        } else {
-                            2
-                        }
-                    });
+                Ok(devices) => {
+                    let preferred = gpu::preferred_device_position(&devices).unwrap_or(0);
                     self.gpu_status = format!(
-                        "已检测到 {} 个 GPU，首选 {}",
+                        "已自动检测 {} 个 OpenCL GPU，首选 {}",
                         devices.len(),
                         devices
-                            .first()
+                            .get(preferred)
                             .map(|device| device.name.as_str())
                             .unwrap_or("-")
                     );
                     self.gpu_devices = devices;
-                    self.selected_gpu = 0;
+                    self.selected_gpu = preferred;
                 }
                 Err(error) => self.gpu_status = error,
             }
@@ -395,11 +546,24 @@ impl VanityApp {
                         self.attempts = result.attempts;
                         self.rate = result.average_rate;
                         self.elapsed_seconds = result.elapsed_seconds;
+                        self.selected_saved = None;
                         self.export_status = Some(match autosave::save_plaintext(&result) {
-                            Ok(path) => format!("已自动保存明文结果：{}", path.display()),
+                            Ok(path) => match autosave::load_saved() {
+                                Ok(saved) => {
+                                    self.selected_saved =
+                                        saved.iter().position(|item| item.path == path);
+                                    self.saved_wallets = saved;
+                                    format!("已自动保存明文结果：{}", path.display())
+                                }
+                                Err(error) => format!(
+                                    "已保存到 {}，但刷新记录列表失败：{error}",
+                                    path.display()
+                                ),
+                            },
                             Err(error) => format!("自动保存失败：{error}"),
                         });
                         self.result = Some(result);
+                        self.confirm_delete = false;
                         self.running = false;
                         self.status = "已命中指定地址条件".into();
                     }
@@ -428,16 +592,26 @@ impl VanityApp {
                         attempts,
                         elapsed_seconds,
                         rate,
+                        gpu_filter_rate,
                     } => {
                         self.benchmark_rates
                             .insert(self.current_benchmark_key(), rate);
-                        self.benchmark_status = Some(format!(
-                            "{} 测速完成：{} candidates/s，{} 个候选 / {}",
-                            self.task_backend.label(),
-                            format_count(rate),
-                            format_count(attempts as f64),
-                            format_duration(elapsed_seconds)
-                        ));
+                        self.benchmark_status = Some(if let Some(gpu_rate) = gpu_filter_rate {
+                            format!(
+                                "Web3 完整钱包：{}/s；GPU 地址筛选：{}/s；前置 BIP39/PBKDF2 与路径派生由 CPU {} 线程完成",
+                                format_count(rate),
+                                format_count(gpu_rate),
+                                self.threads
+                            )
+                        } else {
+                            format!(
+                                "{} 测速完成：{}/s，{} 个候选 / {}",
+                                self.task_backend.label(),
+                                format_count(rate),
+                                format_count(attempts as f64),
+                                format_duration(elapsed_seconds)
+                            )
+                        });
                         self.benchmarking = false;
                     }
                     BenchmarkEvent::Error(error) => {
@@ -484,20 +658,56 @@ impl VanityApp {
         }
     }
 
+    fn select_saved_wallet(&mut self, index: usize) {
+        if let Some(saved) = self.saved_wallets.get(index) {
+            self.selected_saved = Some(index);
+            self.result = Some(saved.result.clone());
+            self.export_status = Some(format!("自动保存文件：{}", saved.path.display()));
+            self.confirm_delete = false;
+        }
+    }
+
+    fn delete_selected_wallet(&mut self) {
+        let Some(index) = self.selected_saved else {
+            return;
+        };
+        let Some(saved) = self.saved_wallets.get(index) else {
+            return;
+        };
+        match autosave::delete_saved(&saved.path) {
+            Ok(()) => {
+                self.saved_wallets.remove(index);
+                self.selected_saved = if self.saved_wallets.is_empty() {
+                    None
+                } else {
+                    Some(index.min(self.saved_wallets.len() - 1))
+                };
+                self.result = self
+                    .selected_saved
+                    .and_then(|selected| self.saved_wallets.get(selected))
+                    .map(|saved| saved.result.clone());
+                self.export_status = Some("自动保存记录已删除".into());
+            }
+            Err(error) => self.export_status = Some(error),
+        }
+        self.confirm_delete = false;
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui.ctx());
         ui.add_space(4.0);
         ui.label(
             RichText::new("VANITYFORGE")
                 .size(11.0)
-                .color(ACCENT)
+                .color(colors.accent)
                 .strong(),
         );
         ui.label(RichText::new("靓址工坊").size(24.0).strong());
         ui.label(RichText::new("VanityForge").size(19.0).strong());
-        ui.label(RichText::new("本地离线区块链靓号地址生成器").color(MUTED));
+        ui.label(RichText::new("本地离线区块链靓号地址生成器").color(colors.muted));
         ui.add_space(24.0);
 
-        ui.label(RichText::new("生成方式").color(MUTED).strong());
+        ui.label(RichText::new("生成方式").color(colors.muted).strong());
         ui.add_space(8.0);
         for mode in SearchMode::ALL {
             let selected = self.mode == mode;
@@ -506,11 +716,13 @@ impl VanityApp {
                 egui::Button::new(mode.label())
                     .selected(selected)
                     .fill(if selected {
-                        PANEL_ALT
+                        colors.panel_hover
                     } else {
-                        Color32::TRANSPARENT
+                        colors.panel
                     })
-                    .min_size(Vec2::new(210.0, 40.0)),
+                    .stroke(Stroke::new(1.0, colors.border))
+                    .corner_radius(8.0)
+                    .min_size(Vec2::new(ui.available_width().min(210.0), 40.0)),
             );
             if response.clicked() {
                 self.mode = mode;
@@ -522,33 +734,38 @@ impl VanityApp {
         ui.add_space(20.0);
         ui.separator();
         ui.add_space(16.0);
-        ui.label(RichText::new("当前网络").color(MUTED).strong());
+        ui.label(RichText::new("当前网络").color(colors.muted).strong());
         ui.add_space(8.0);
         egui::Frame::new()
-            .fill(PANEL)
+            .fill(colors.panel)
             .corner_radius(7.0)
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.label(RichText::new(self.network.label()).size(16.0).strong());
                 ui.label(
                     RichText::new(self.network.address_format())
-                        .color(MUTED)
+                        .color(colors.muted)
                         .size(12.0),
                 );
                 ui.add_space(5.0);
                 ui.label(
                     RichText::new(self.network.path(0))
-                        .color(BLUE)
+                        .color(colors.blue)
                         .monospace()
                         .size(11.0),
                 );
             });
 
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(12.0);
+        self.saved_wallet_sidebar(ui);
+
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.add_space(8.0);
             ui.label(
-                RichText::new("v0.4.0 · Windows x64")
-                    .color(MUTED)
+                RichText::new("v0.4.1 · Windows x64")
+                    .color(colors.muted)
                     .size(11.0),
             );
             ui.add_space(12.0);
@@ -558,35 +775,179 @@ impl VanityApp {
             security_line(ui, "完全本地计算");
             security_line(ui, "GPU 命中由 CPU 复核");
             ui.add_space(8.0);
-            ui.label(RichText::new("安全状态").color(MUTED).strong());
+            ui.label(RichText::new("安全状态").color(colors.muted).strong());
         });
     }
 
-    fn header(&self, ui: &mut egui::Ui) {
+    fn saved_wallet_sidebar(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui.ctx());
         ui.horizontal(|ui| {
+            ui.label(RichText::new("生成记录").color(colors.muted).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(self.saved_wallets.len().to_string())
+                        .color(colors.accent)
+                        .size(11.0),
+                );
+            });
+        });
+        ui.add_space(6.0);
+
+        if self.saved_wallets.is_empty() {
+            ui.label(
+                RichText::new("命中后会在这里逐条排列")
+                    .color(colors.muted)
+                    .size(11.0),
+            );
+            return;
+        }
+
+        let mut requested_selection = None;
+        let list_height = (ui.available_height() - 210.0).clamp(64.0, 200.0);
+        egui::ScrollArea::vertical()
+            .id_salt("saved_wallet_sidebar")
+            .max_height(list_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (index, saved) in self.saved_wallets.iter().enumerate() {
+                    let selected = self.selected_saved == Some(index);
+                    let response = ui.add_sized(
+                        [ui.available_width(), 36.0],
+                        egui::Button::new(sidebar_wallet_label(saved))
+                            .selected(selected)
+                            .fill(if selected {
+                                colors.panel_hover
+                            } else {
+                                colors.panel
+                            })
+                            .stroke(Stroke::new(1.0, colors.border))
+                            .corner_radius(7.0),
+                    );
+                    if response.on_hover_text(&saved.result.address).clicked() {
+                        requested_selection = Some(index);
+                    }
+                }
+            });
+
+        if let Some(index) = requested_selection {
+            self.select_saved_wallet(index);
+        }
+    }
+
+    fn compact_navigation(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("靓址工坊").size(20.0).strong());
+            ui.label(RichText::new("VanityForge").color(colors.muted));
+            ui.separator();
+            for mode in SearchMode::ALL {
+                let selected = self.mode == mode;
+                let response = ui.add_enabled(
+                    !self.running && !self.benchmarking,
+                    egui::Button::new(mode.label())
+                        .selected(selected)
+                        .fill(if selected {
+                            colors.panel_hover
+                        } else {
+                            colors.panel
+                        })
+                        .stroke(Stroke::new(1.0, colors.border))
+                        .corner_radius(8.0)
+                        .min_size(Vec2::new(132.0, 36.0)),
+                );
+                if response.clicked() {
+                    self.mode = mode;
+                    self.reset_task_state();
+                    self.benchmark_status = None;
+                }
+            }
+        });
+    }
+
+    fn main_content(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let side_margin = if compact { 12.0 } else { 22.0 };
+        ui.horizontal(|ui| {
+            ui.add_space(side_margin);
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - side_margin).max(0.0));
+                self.header(ui);
+                ui.add_space(if compact { 12.0 } else { 18.0 });
+                self.config_panel(ui);
+                ui.add_space(14.0);
+                self.estimate_panel(ui);
+                ui.add_space(14.0);
+                self.controls(ui);
+                ui.add_space(14.0);
+                self.live_panel(ui);
+                self.result_panel(ui, compact);
+                ui.add_space(24.0);
+            });
+        });
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new(self.mode.label()).size(22.0).strong());
-                ui.label(RichText::new(self.mode.description()).color(MUTED));
+                ui.label(RichText::new(self.mode.description()).color(colors.muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                status_pill(ui, &self.status, self.running, self.result.is_some());
+                let previous_theme = self.theme_preference;
+                egui::ComboBox::from_id_salt("theme_selector")
+                    .selected_text(match self.theme_preference {
+                        ThemePreference::System => "主题 · 自适应",
+                        ThemePreference::Light => "主题 · 浅色",
+                        ThemePreference::Dark => "主题 · 深色",
+                    })
+                    .width(108.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.theme_preference,
+                            ThemePreference::System,
+                            "自适应系统",
+                        );
+                        ui.selectable_value(
+                            &mut self.theme_preference,
+                            ThemePreference::Light,
+                            "浅色主题",
+                        );
+                        ui.selectable_value(
+                            &mut self.theme_preference,
+                            ThemePreference::Dark,
+                            "深色主题",
+                        );
+                    })
+                    .response
+                    .on_hover_text("选择浅色、深色或跟随系统主题");
+                if self.theme_preference != previous_theme {
+                    ui.ctx().set_theme(self.theme_preference);
+                }
+                ui.add_space(6.0);
+                status_pill(
+                    ui,
+                    &self.status,
+                    self.running,
+                    self.result.is_some() && !self.running,
+                );
             });
         });
     }
 
     fn config_panel(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui.ctx());
         egui::Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(colors.panel)
+            .stroke(Stroke::new(1.0, colors.border))
             .corner_radius(8.0)
             .inner_margin(18.0)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("任务配置").size(16.0).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(self.network.compatibility_note())
-                                .color(MUTED)
+                                .color(colors.muted)
                                 .size(11.0),
                         );
                     });
@@ -598,135 +959,123 @@ impl VanityApp {
                 let previous_preference = self.compute_preference;
                 let previous_gpu = self.selected_gpu;
                 ui.add_enabled_ui(!self.running && !self.benchmarking, |ui| {
-                    ui.columns(3, |columns| {
-                        field_label(&mut columns[0], "网络");
-                        egui::ComboBox::from_id_salt("network_selector")
-                            .selected_text(format!(
-                                "{}  ·  {}",
-                                self.network.short_label(),
-                                self.network.label()
-                            ))
-                            .width(columns[0].available_width())
-                            .show_ui(&mut columns[0], |ui| {
-                                network_group(
-                                    ui,
-                                    "EVM 网络",
-                                    NetworkFamily::Evm,
-                                    &mut self.network,
-                                );
-                                ui.separator();
-                                network_group(ui, "TRON", NetworkFamily::Tron, &mut self.network);
-                                network_group(
-                                    ui,
-                                    "Bitcoin",
-                                    NetworkFamily::BitcoinSegwit,
-                                    &mut self.network,
-                                );
-                                network_group(
-                                    ui,
-                                    "Litecoin / Dogecoin",
-                                    NetworkFamily::Base58P2pkh,
-                                    &mut self.network,
-                                );
-                                network_group(
-                                    ui,
-                                    "Ed25519 网络",
-                                    NetworkFamily::Solana,
-                                    &mut self.network,
-                                );
-                            });
-
-                        field_label(&mut columns[1], "自定义前缀");
-                        let prefix_response = columns[1].add(
-                            egui::TextEdit::singleline(&mut self.prefix)
-                                .hint_text("例如 888")
-                                .desired_width(f32::INFINITY),
-                        );
-                        field_label(&mut columns[2], "指定尾号");
-                        let suffix_response = columns[2].add(
-                            egui::TextEdit::singleline(&mut self.suffix)
-                                .hint_text("例如 888")
-                                .desired_width(f32::INFINITY),
-                        );
-                        if prefix_response.changed() || suffix_response.changed() {
-                            self.reset_task_state();
-                        }
-                    });
+                    let pattern_changed = if ui.available_width() >= 760.0 {
+                        let mut changed = false;
+                        ui.columns(3, |columns| {
+                            self.network_selector(&mut columns[0]);
+                            changed |= self.prefix_field(&mut columns[1]);
+                            changed |= self.suffix_field(&mut columns[2]);
+                        });
+                        changed
+                    } else {
+                        self.network_selector(ui);
+                        ui.add_space(8.0);
+                        let mut changed = false;
+                        ui.columns(2, |columns| {
+                            changed |= self.prefix_field(&mut columns[0]);
+                            changed |= self.suffix_field(&mut columns[1]);
+                        });
+                        changed
+                    };
+                    if pattern_changed {
+                        self.reset_task_state();
+                    }
                     ui.label(
                         RichText::new(format!(
                             "{}；前缀和尾号可单独使用，也可同时组合",
                             self.network.pattern_hint()
                         ))
-                        .color(MUTED)
+                        .color(colors.muted)
                         .size(11.0),
                     );
 
                     ui.add_space(14.0);
-                    ui.columns(2, |columns| {
-                        field_label(&mut columns[0], "计算策略");
-                        columns[0].horizontal(|ui| {
-                            for preference in ComputePreference::ALL {
-                                ui.selectable_value(
-                                    &mut self.compute_preference,
-                                    preference,
-                                    preference.label(),
-                                );
+                    let hybrid_mnemonic_gpu = self.active_backend() == ComputeBackend::Gpu
+                        && self.mode == SearchMode::NewMnemonic;
+                    let compute_width = ui.available_width();
+                    if hybrid_mnemonic_gpu && compute_width >= 940.0 {
+                        ui.columns(3, |columns| {
+                            self.compute_preference_selector(&mut columns[0]);
+                            self.gpu_device_selector(&mut columns[1]);
+                            self.thread_selector(&mut columns[2], "CPU 派生线程");
+                        });
+                    } else if hybrid_mnemonic_gpu && compute_width >= 560.0 {
+                        ui.columns(2, |columns| {
+                            self.compute_preference_selector(&mut columns[0]);
+                            self.gpu_device_selector(&mut columns[1]);
+                        });
+                        ui.add_space(8.0);
+                        self.thread_selector(ui, "CPU 派生线程");
+                    } else if !hybrid_mnemonic_gpu && compute_width >= 620.0 {
+                        ui.columns(2, |columns| {
+                            self.compute_preference_selector(&mut columns[0]);
+                            if self.active_backend() == ComputeBackend::Gpu {
+                                self.gpu_device_selector(&mut columns[1]);
+                            } else if self.mode.supports_threads() {
+                                self.thread_selector(&mut columns[1], "CPU 工作线程");
+                            } else {
+                                field_label(&mut columns[1], "实际后端");
+                                columns[1].label("CPU · 单线程索引扫描");
                             }
                         });
-
+                    } else {
+                        self.compute_preference_selector(ui);
+                        ui.add_space(8.0);
                         if self.active_backend() == ComputeBackend::Gpu {
-                            field_label(&mut columns[1], "GPU 设备");
-                            let selected_text = self
-                                .gpu_devices
-                                .get(self.selected_gpu)
-                                .map(|device| format!("GPU {} · {}", device.index, device.name))
-                                .unwrap_or_else(|| "正在检测设备".into());
-                            egui::ComboBox::from_id_salt("gpu_selector")
-                                .selected_text(selected_text)
-                                .width(columns[1].available_width())
-                                .show_ui(&mut columns[1], |ui| {
-                                    for (position, device) in self.gpu_devices.iter().enumerate() {
-                                        let memory_gib =
-                                            device.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                                        ui.selectable_value(
-                                            &mut self.selected_gpu,
-                                            position,
-                                            format!(
-                                                "GPU {} · {} · {:.1} GiB · {} CU",
-                                                device.index,
-                                                device.name,
-                                                memory_gib,
-                                                device.compute_units
-                                            ),
-                                        );
-                                    }
-                                });
+                            self.gpu_device_selector(ui);
+                            if hybrid_mnemonic_gpu {
+                                ui.add_space(8.0);
+                                self.thread_selector(ui, "CPU 派生线程");
+                            }
                         } else if self.mode.supports_threads() {
-                            field_label(&mut columns[1], "CPU 工作线程");
-                            columns[1].add(
-                                egui::Slider::new(&mut self.threads, 1..=num_cpus::get().max(1))
-                                    .suffix(" 线程"),
-                            );
+                            self.thread_selector(ui, "CPU 工作线程");
                         } else {
-                            field_label(&mut columns[1], "实际后端");
-                            columns[1].label("CPU · 单线程索引扫描");
+                            field_label(ui, "实际后端");
+                            ui.label("CPU · 单线程索引扫描");
                         }
-                    });
-                    ui.label(RichText::new(self.compute_note()).color(BLUE).size(11.0));
+                    }
+                    ui.label(
+                        RichText::new(self.compute_note())
+                            .color(colors.blue)
+                            .size(11.0),
+                    );
+                    if hybrid_mnemonic_gpu {
+                        ui.label(
+                            RichText::new(
+                                "Web3 显示的是完整钱包吞吐；BIP39/PBKDF2 与路径派生决定上限，GPU 负责批量公钥和地址筛选。",
+                            )
+                            .color(colors.warning)
+                            .size(10.0),
+                        );
+                    }
                     if self.active_backend() == ComputeBackend::Gpu
                         && let Some(device) = self.gpu_devices.get(self.selected_gpu)
                     {
                         let memory_gib = device.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let memory_kind = if device.host_unified_memory {
+                            "共享内存"
+                        } else {
+                            "独立显存"
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{} · {} · {:.1} GiB",
-                                device.vendor, device.opencl_version, memory_gib
+                                "{} · {} · {:.1} GiB {} · {} CU · {} MHz",
+                                device.vendor,
+                                device.opencl_version,
+                                memory_gib,
+                                memory_kind,
+                                device.compute_units,
+                                device.max_clock_mhz
                             ))
-                            .color(MUTED)
+                            .color(colors.muted)
                             .size(10.0),
                         );
                     }
-                    ui.label(RichText::new(&self.gpu_status).color(MUTED).size(11.0));
+                    ui.label(
+                        RichText::new(&self.gpu_status)
+                            .color(colors.muted)
+                            .size(11.0),
+                    );
 
                     ui.add_space(14.0);
                     match self.mode {
@@ -747,20 +1096,41 @@ impl VanityApp {
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(10.0);
-                            ui.columns(3, |columns| {
-                                field_label(&mut columns[0], "起始索引");
-                                columns[0]
-                                    .add(egui::DragValue::new(&mut self.start_index).speed(1));
-                                field_label(&mut columns[1], "结束索引");
-                                columns[1]
-                                    .add(egui::DragValue::new(&mut self.max_index).speed(100));
-                                field_label(&mut columns[2], "Passphrase（可选）");
-                                columns[2].add(
+                            if ui.available_width() >= 760.0 {
+                                ui.columns(3, |columns| {
+                                    field_label(&mut columns[0], "起始索引");
+                                    columns[0].add(
+                                        egui::DragValue::new(&mut self.start_index).speed(1),
+                                    );
+                                    field_label(&mut columns[1], "结束索引");
+                                    columns[1].add(
+                                        egui::DragValue::new(&mut self.max_index).speed(100),
+                                    );
+                                    field_label(&mut columns[2], "Passphrase（可选）");
+                                    columns[2].add(
+                                        egui::TextEdit::singleline(&mut self.passphrase)
+                                            .password(true)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                            } else {
+                                ui.columns(2, |columns| {
+                                    field_label(&mut columns[0], "起始索引");
+                                    columns[0].add(
+                                        egui::DragValue::new(&mut self.start_index).speed(1),
+                                    );
+                                    field_label(&mut columns[1], "结束索引");
+                                    columns[1].add(
+                                        egui::DragValue::new(&mut self.max_index).speed(100),
+                                    );
+                                });
+                                field_label(ui, "Passphrase（可选）");
+                                ui.add(
                                     egui::TextEdit::singleline(&mut self.passphrase)
                                         .password(true)
                                         .desired_width(f32::INFINITY),
                                 );
-                            });
+                            }
                         }
                     }
                 });
@@ -777,15 +1147,20 @@ impl VanityApp {
                 ui.separator();
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
-                    info_badge(ui, self.network.category(), BLUE);
-                    info_badge(ui, &self.compute_note(), WARNING);
-                    info_badge(ui, self.network.address_format(), MUTED);
-                    info_badge(ui, &format!("标准路径 {}", self.network.path(0)), ACCENT);
+                    info_badge(ui, self.network.category(), colors.blue);
+                    info_badge(ui, &self.compute_note(), colors.warning);
+                    info_badge(ui, self.network.address_format(), colors.muted);
+                    info_badge(
+                        ui,
+                        &format!("标准路径 {}", self.network.path(0)),
+                        colors.accent,
+                    );
                 });
             });
     }
 
     fn estimate_panel(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui.ctx());
         let expected = self.expected_attempts();
         let measured_rate = self.measured_rate();
         let mean = measured_rate.map(|rate| expected / rate);
@@ -793,8 +1168,8 @@ impl VanityApp {
         let p90 = measured_rate.map(|rate| expected * std::f64::consts::LN_10 / rate);
 
         egui::Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(colors.panel)
+            .stroke(Stroke::new(1.0, colors.border))
             .corner_radius(8.0)
             .inner_margin(18.0)
             .show(ui, |ui| {
@@ -810,7 +1185,9 @@ impl VanityApp {
                         };
                         let response = ui.add_enabled(
                             !self.running && !self.benchmarking,
-                            egui::Button::new(button_text).fill(PANEL_ALT),
+                            egui::Button::new(button_text)
+                                .fill(colors.panel_alt)
+                                .corner_radius(8.0),
                         );
                         if response.clicked() {
                             self.start_benchmark();
@@ -822,38 +1199,31 @@ impl VanityApp {
                 });
                 ui.add_space(14.0);
 
-                ui.columns(4, |columns| {
-                    stat_cell(
-                        &mut columns[0],
-                        "理论平均尝试",
-                        &format_count(expected),
-                        None,
-                    );
-                    stat_cell(
-                        &mut columns[1],
+                let stats = [
+                    ("理论平均尝试", format_count(expected), None),
+                    (
                         "本机实测速度",
-                        &measured_rate
+                        measured_rate
                             .map(|rate| format!("{}/s", format_count(rate)))
                             .unwrap_or_else(|| "待测速".into()),
                         None,
-                    );
-                    stat_cell(
-                        &mut columns[2],
+                    ),
+                    (
                         "50% 命中时间",
-                        &p50.map(format_duration).unwrap_or_else(|| "待测速".into()),
+                        p50.map(format_duration).unwrap_or_else(|| "待测速".into()),
                         Some("50% 累计概率"),
-                    );
-                    stat_cell(
-                        &mut columns[3],
+                    ),
+                    (
                         "90% 命中时间",
-                        &p90.map(format_duration).unwrap_or_else(|| "待测速".into()),
+                        p90.map(format_duration).unwrap_or_else(|| "待测速".into()),
                         Some("90% 累计概率"),
-                    );
-                });
+                    ),
+                ];
+                stat_grid(ui, &stats);
 
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("平均耗时").color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("平均耗时").color(colors.muted));
                     ui.label(
                         RichText::new(
                             mean.map(format_duration)
@@ -864,25 +1234,27 @@ impl VanityApp {
                     ui.separator();
                     ui.label(
                         RichText::new("概率任务没有确定倒计时，实际时间可能更短或更长")
-                            .color(WARNING)
+                            .color(colors.warning)
                             .size(11.0),
                     );
                 });
 
                 if let Some(status) = &self.benchmark_status {
                     ui.add_space(7.0);
-                    ui.label(RichText::new(status).color(ACCENT).size(11.0));
+                    ui.label(RichText::new(status).color(colors.accent).size(11.0));
                 }
             });
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        let colors = palette(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
             if self.running {
                 if ui
                     .add(
                         egui::Button::new("停止任务")
-                            .fill(DANGER)
+                            .fill(colors.danger)
+                            .corner_radius(8.0)
                             .min_size(Vec2::new(120.0, 40.0)),
                     )
                     .clicked()
@@ -894,7 +1266,8 @@ impl VanityApp {
                 .add_enabled(
                     !self.benchmarking,
                     egui::Button::new("开始生成")
-                        .fill(ACCENT)
+                        .fill(colors.accent)
+                        .corner_radius(8.0)
                         .min_size(Vec2::new(120.0, 40.0)),
                 )
                 .clicked()
@@ -903,23 +1276,28 @@ impl VanityApp {
             }
 
             ui.add_space(8.0);
-            ui.label(RichText::new(&self.status).color(if self.running { ACCENT } else { MUTED }));
+            ui.label(RichText::new(&self.status).color(if self.running {
+                colors.accent
+            } else {
+                colors.muted
+            }));
         });
 
         if let Some(error) = &self.error {
             ui.add_space(10.0);
             egui::Frame::new()
-                .fill(Color32::from_rgb(65, 32, 38))
-                .stroke(Stroke::new(1.0, DANGER))
+                .fill(colors.error_panel)
+                .stroke(Stroke::new(1.0, colors.danger))
                 .corner_radius(6.0)
                 .inner_margin(11.0)
                 .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(255, 184, 191), error);
+                    ui.colored_label(colors.error_text, error);
                 });
         }
     }
 
     fn live_panel(&self, ui: &mut egui::Ui) {
+        let colors = palette(ui.ctx());
         let probability = self.hit_probability();
         let animated_probability =
             ui.ctx()
@@ -929,42 +1307,27 @@ impl VanityApp {
         let mean_remaining = measured_rate.map(|rate| expected / rate);
 
         egui::Frame::new()
-            .fill(PANEL)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(colors.panel)
+            .stroke(Stroke::new(1.0, colors.border))
             .corner_radius(8.0)
             .inner_margin(18.0)
             .show(ui, |ui| {
-                ui.columns(4, |columns| {
-                    stat_cell(
-                        &mut columns[0],
-                        "已生成候选",
-                        &format_count(self.attempts as f64),
-                        None,
-                    );
-                    stat_cell(
-                        &mut columns[1],
-                        "当前速度",
-                        &format!("{}/s", format_count(self.rate)),
-                        None,
-                    );
-                    stat_cell(
-                        &mut columns[2],
-                        "运行时间",
-                        &format_duration(self.elapsed_seconds),
-                        None,
-                    );
-                    stat_cell(
-                        &mut columns[3],
+                let stats = [
+                    ("已生成候选", format_count(self.attempts as f64), None),
+                    ("当前速度", format!("{}/s", format_count(self.rate)), None),
+                    ("运行时间", format_duration(self.elapsed_seconds), None),
+                    (
                         "平均等待",
-                        &mean_remaining
+                        mean_remaining
                             .map(format_duration)
                             .unwrap_or_else(|| "待测速".into()),
                         Some("随机搜索具有无记忆性，这是当前算力下的平均等待"),
-                    );
-                });
+                    ),
+                ];
+                stat_grid(ui, &stats);
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("累计命中概率").color(MUTED));
+                    ui.label(RichText::new("累计命中概率").color(colors.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(format_probability(probability)).strong());
                     });
@@ -972,24 +1335,26 @@ impl VanityApp {
                 ui.add(
                     ProgressBar::new(animated_probability)
                         .desired_height(12.0)
-                        .fill(ACCENT)
+                        .fill(colors.accent)
                         .animate(self.running),
                 );
             });
     }
 
-    fn result_panel(&mut self, ui: &mut egui::Ui) {
+    fn result_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
         let Some(result) = self.result.clone() else {
             return;
         };
+        let colors = palette(ui.ctx());
+        let mut requested_selection = None;
         let reveal_factor = ui
             .ctx()
             .animate_bool_with_time(Id::new("result_visible"), true, 0.22);
         ui.add_space(10.0 * reveal_factor);
 
         egui::Frame::new()
-            .fill(Color32::from_rgb(20, 41, 36))
-            .stroke(Stroke::new(1.0, ACCENT))
+            .fill(colors.result_panel)
+            .stroke(Stroke::new(1.0, colors.accent))
             .corner_radius(8.0)
             .inner_margin(18.0)
             .show(ui, |ui| {
@@ -998,8 +1363,60 @@ impl VanityApp {
                         RichText::new(format!("命中结果 · {}", result.network.label()))
                             .size(18.0)
                             .strong()
-                            .color(ACCENT_BRIGHT),
+                            .color(colors.accent_bright),
                     );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.selected_saved.is_some() {
+                            if self.confirm_delete {
+                                if ui
+                                    .add(
+                                        egui::Button::new("确认删除")
+                                            .fill(colors.danger)
+                                            .corner_radius(8.0),
+                                    )
+                                    .clicked()
+                                {
+                                    self.delete_selected_wallet();
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.confirm_delete = false;
+                                }
+                            } else if ui
+                                .add(
+                                    egui::Button::new("删除保存记录")
+                                        .fill(colors.panel_alt)
+                                        .stroke(Stroke::new(1.0, colors.danger))
+                                        .corner_radius(8.0),
+                                )
+                                .clicked()
+                            {
+                                self.confirm_delete = true;
+                            }
+                        }
+                        if compact && !self.saved_wallets.is_empty() {
+                            let selected_text = self
+                                .selected_saved
+                                .and_then(|index| self.saved_wallets.get(index))
+                                .map(saved_wallet_label)
+                                .unwrap_or_else(|| "选择已保存结果".into());
+                            egui::ComboBox::from_id_salt("saved_wallet_selector")
+                                .selected_text(selected_text)
+                                .width(230.0_f32.min(ui.available_width()))
+                                .show_ui(ui, |ui| {
+                                    for (index, saved) in self.saved_wallets.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(
+                                                self.selected_saved == Some(index),
+                                                saved_wallet_label(saved),
+                                            )
+                                            .clicked()
+                                        {
+                                            requested_selection = Some(index);
+                                        }
+                                    }
+                                });
+                        }
+                    });
                 });
                 ui.add_space(12.0);
 
@@ -1023,42 +1440,54 @@ impl VanityApp {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     if !result.requested_prefix.is_empty() {
-                        info_badge(ui, &format!("前缀 {}", result.requested_prefix), ACCENT);
+                        info_badge(
+                            ui,
+                            &format!("前缀 {}", result.requested_prefix),
+                            colors.accent,
+                        );
                     }
                     if !result.requested_suffix.is_empty() {
-                        info_badge(ui, &format!("尾号 {}", result.requested_suffix), ACCENT);
+                        info_badge(
+                            ui,
+                            &format!("尾号 {}", result.requested_suffix),
+                            colors.accent,
+                        );
                     }
                     info_badge(
                         ui,
                         &format!("{} 次尝试", format_count(result.attempts as f64)),
-                        MUTED,
+                        colors.muted,
                     );
                     info_badge(
                         ui,
                         &format!("耗时 {}", format_duration(result.elapsed_seconds)),
-                        MUTED,
+                        colors.muted,
                     );
                     info_badge(
                         ui,
                         &format!("平均 {}/s", format_count(result.average_rate)),
-                        MUTED,
+                        colors.muted,
                     );
-                    info_badge(ui, &result.compute_backend, BLUE);
+                    info_badge(ui, &result.compute_backend, colors.blue);
                 });
 
                 ui.add_space(14.0);
                 ui.separator();
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("导出口令").color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("导出口令").color(colors.muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_password)
                             .password(true)
                             .hint_text("留空导出明文 JSON")
-                            .desired_width(260.0),
+                            .desired_width(ui.available_width().clamp(160.0, 260.0)),
                     );
                     if ui
-                        .add(egui::Button::new("导出结果").fill(PANEL_ALT))
+                        .add(
+                            egui::Button::new("导出结果")
+                                .fill(colors.panel_alt)
+                                .corner_radius(8.0),
+                        )
                         .clicked()
                     {
                         self.export_result();
@@ -1073,67 +1502,72 @@ impl VanityApp {
                 ui.label(
                     RichText::new(export_hint)
                         .color(if self.export_password.is_empty() {
-                            WARNING
+                            colors.warning
                         } else {
-                            MUTED
+                            colors.muted
                         })
                         .size(11.0),
                 );
                 if let Some(status) = &self.export_status {
-                    ui.label(RichText::new(status).color(ACCENT).size(11.0));
+                    ui.label(RichText::new(status).color(colors.accent).size(11.0));
                 }
             });
+        if let Some(index) = requested_selection {
+            self.select_saved_wallet(index);
+        }
     }
 }
 
 impl eframe::App for VanityApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
+        ui.ctx().set_theme(self.theme_preference);
         if self.running || self.benchmarking || self.result.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
         }
 
+        let colors = palette(ui.ctx());
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+            .frame(egui::Frame::new().fill(colors.bg))
             .show(ui, |ui| {
                 let height = ui.available_height();
-                ui.horizontal_top(|ui| {
-                    egui::Frame::new()
-                        .fill(SIDEBAR)
-                        .inner_margin(20.0)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_size(Vec2::new(230.0, height));
-                                ui.set_max_width(230.0);
-                                self.sidebar(ui);
-                            });
-                        });
-
+                let compact = ui.available_width() < 1040.0;
+                if compact {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_width((ui.available_width() - 24.0).max(690.0));
-                                ui.add_space(22.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(22.0);
-                                    ui.vertical(|ui| {
-                                        self.header(ui);
-                                        ui.add_space(18.0);
-                                        self.config_panel(ui);
-                                        ui.add_space(14.0);
-                                        self.estimate_panel(ui);
-                                        ui.add_space(14.0);
-                                        self.controls(ui);
-                                        ui.add_space(14.0);
-                                        self.live_panel(ui);
-                                        self.result_panel(ui);
-                                        ui.add_space(24.0);
-                                    });
+                            ui.set_width(ui.available_width());
+                            egui::Frame::new()
+                                .fill(colors.sidebar)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    self.compact_navigation(ui);
+                                });
+                            ui.add_space(12.0);
+                            self.main_content(ui, true);
+                        });
+                } else {
+                    ui.horizontal_top(|ui| {
+                        egui::Frame::new()
+                            .fill(colors.sidebar)
+                            .inner_margin(20.0)
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_min_size(Vec2::new(230.0, height));
+                                    ui.set_max_width(230.0);
+                                    self.sidebar(ui);
                                 });
                             });
-                        });
-                });
+
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add_space(22.0);
+                                self.main_content(ui, false);
+                            });
+                    });
+                }
             });
     }
 }
@@ -1156,27 +1590,54 @@ fn configure_style(ctx: &egui::Context) {
             .push("chinese".into());
     }
     ctx.set_fonts(fonts);
+    configure_theme_style(ctx, Theme::Dark, DARK);
+    configure_theme_style(ctx, Theme::Light, LIGHT);
+    ctx.set_theme(ThemePreference::System);
+}
 
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.selection.bg_fill = ACCENT;
-    visuals.widgets.inactive.bg_fill = PANEL_ALT;
-    visuals.widgets.hovered.bg_fill = PANEL_HOVER;
-    visuals.widgets.active.bg_fill = ACCENT_BRIGHT;
-    visuals.widgets.inactive.corner_radius = 6.0.into();
-    visuals.widgets.hovered.corner_radius = 6.0.into();
-    visuals.widgets.active.corner_radius = 6.0.into();
-    ctx.set_visuals(visuals);
-
-    ctx.all_styles_mut(|style| {
+fn configure_theme_style(ctx: &egui::Context, theme: Theme, colors: Palette) {
+    ctx.style_mut_of(theme, |style| {
+        let mut visuals = theme.default_visuals();
+        visuals.panel_fill = colors.bg;
+        visuals.window_fill = colors.panel;
+        visuals.extreme_bg_color = colors.panel_alt;
+        visuals.faint_bg_color = colors.panel_alt;
+        visuals.selection.bg_fill = colors.accent;
+        visuals.selection.stroke = Stroke::new(1.0, colors.accent_bright);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, colors.border);
+        visuals.widgets.inactive.bg_fill = colors.panel_alt;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, colors.border);
+        visuals.widgets.hovered.bg_fill = colors.panel_hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, colors.accent);
+        visuals.widgets.active.bg_fill = colors.accent;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, colors.accent_bright);
+        visuals.widgets.open.bg_fill = colors.panel_hover;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, colors.accent);
+        visuals.override_text_color = Some(colors.text);
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = 8.0.into();
+        }
+        style.visuals = visuals;
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(15.0, 9.0);
-        style.visuals.override_text_color = Some(TEXT);
     });
 }
 
+fn palette(ctx: &egui::Context) -> Palette {
+    match ctx.theme() {
+        Theme::Dark => DARK,
+        Theme::Light => LIGHT,
+    }
+}
+
 fn network_group(ui: &mut egui::Ui, title: &str, family: NetworkFamily, selected: &mut Network) {
+    let colors = palette(ui.ctx());
     let networks: Vec<Network> = Network::ALL
         .into_iter()
         .filter(|network| network.family() == family)
@@ -1184,22 +1645,23 @@ fn network_group(ui: &mut egui::Ui, title: &str, family: NetworkFamily, selected
     if networks.is_empty() {
         return;
     }
-    ui.label(RichText::new(title).color(MUTED).size(11.0));
+    ui.label(RichText::new(title).color(colors.muted).size(11.0));
     for network in networks {
         ui.selectable_value(selected, network, network.label());
     }
 }
 
 fn status_pill(ui: &mut egui::Ui, status: &str, running: bool, found: bool) {
+    let colors = palette(ui.ctx());
     let color = if found {
-        ACCENT
+        colors.accent
     } else if running {
-        BLUE
+        colors.blue
     } else {
-        MUTED
+        colors.muted
     };
     egui::Frame::new()
-        .fill(PANEL)
+        .fill(colors.panel)
         .stroke(Stroke::new(1.0, color))
         .corner_radius(6.0)
         .inner_margin(egui::Margin::symmetric(10, 6))
@@ -1212,19 +1674,22 @@ fn status_pill(ui: &mut egui::Ui, status: &str, running: bool, found: bool) {
 }
 
 fn security_line(ui: &mut egui::Ui, label: &str) {
+    let colors = palette(ui.ctx());
     ui.horizontal(|ui| {
-        ui.colored_label(ACCENT, "●");
+        ui.colored_label(colors.accent, "●");
         ui.label(RichText::new(label).size(12.0));
     });
 }
 
 fn field_label(ui: &mut egui::Ui, label: &str) {
-    ui.label(RichText::new(label).color(MUTED).size(12.0));
+    let colors = palette(ui.ctx());
+    ui.label(RichText::new(label).color(colors.muted).size(12.0));
 }
 
 fn info_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let colors = palette(ui.ctx());
     egui::Frame::new()
-        .fill(PANEL_ALT)
+        .fill(colors.panel_alt)
         .corner_radius(5.0)
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
@@ -1233,16 +1698,32 @@ fn info_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 fn stat_cell(ui: &mut egui::Ui, label: &str, value: &str, hint: Option<&str>) {
+    let colors = palette(ui.ctx());
     ui.vertical(|ui| {
-        ui.label(RichText::new(label).color(MUTED).size(11.0));
+        ui.label(RichText::new(label).color(colors.muted).size(11.0));
         ui.label(RichText::new(value).size(18.0).strong());
         if let Some(hint) = hint {
-            ui.label(RichText::new(hint).color(MUTED).size(10.0));
+            ui.label(RichText::new(hint).color(colors.muted).size(10.0));
         }
     });
 }
 
+fn stat_grid(ui: &mut egui::Ui, stats: &[(&str, String, Option<&str>)]) {
+    let column_count = if ui.available_width() >= 680.0 { 4 } else { 2 };
+    for (row_index, row) in stats.chunks(column_count).enumerate() {
+        if row_index > 0 {
+            ui.add_space(12.0);
+        }
+        ui.columns(column_count, |columns| {
+            for (index, (label, value, hint)) in row.iter().enumerate() {
+                stat_cell(&mut columns[index], label, value, *hint);
+            }
+        });
+    }
+}
+
 fn running_pulse(ui: &mut egui::Ui) {
+    let colors = palette(ui.ctx());
     let time = ui.input(|input| input.time) as f32;
     let phase = (time * 3.4).sin() * 0.5 + 0.5;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
@@ -1250,25 +1731,69 @@ fn running_pulse(ui: &mut egui::Ui) {
     ui.painter().circle_filled(
         rect.center(),
         4.0 + phase * 2.2,
-        Color32::from_rgba_unmultiplied(41, 203, 158, alpha),
+        Color32::from_rgba_unmultiplied(
+            colors.accent.r(),
+            colors.accent.g(),
+            colors.accent.b(),
+            alpha,
+        ),
     );
 }
 
 fn value_row(ui: &mut egui::Ui, label: &str, value: &str, copyable: bool) {
-    ui.label(RichText::new(label).color(MUTED).size(11.0));
+    let colors = palette(ui.ctx());
+    ui.label(RichText::new(label).color(colors.muted).size(11.0));
     ui.horizontal(|ui| {
         let mut display = value.to_owned();
+        let field_width = (ui.available_width() - 72.0).max(120.0);
         ui.add_sized(
-            [ui.available_width() - 66.0, 30.0],
+            [field_width, 30.0],
             egui::TextEdit::singleline(&mut display)
                 .interactive(false)
                 .font(egui::TextStyle::Monospace),
         );
-        if copyable && ui.button("复制").clicked() {
+        if copyable
+            && ui
+                .add(
+                    egui::Button::new("复制")
+                        .fill(colors.panel_alt)
+                        .corner_radius(8.0),
+                )
+                .clicked()
+        {
             ui.ctx().copy_text(value.to_owned());
         }
     });
     ui.add_space(6.0);
+}
+
+fn saved_wallet_label(saved: &autosave::SavedWallet) -> String {
+    let address = &saved.result.address;
+    let compact = if address.len() > 20 {
+        format!("{}...{}", &address[..8], &address[address.len() - 8..])
+    } else {
+        address.clone()
+    };
+    format!("{} · {compact}", saved.result.network.short_label())
+}
+
+fn sidebar_wallet_label(saved: &autosave::SavedWallet) -> String {
+    let address = &saved.result.address;
+    let compact = if address.len() > 14 {
+        format!("{}...{}", &address[..5], &address[address.len() - 5..])
+    } else {
+        address.clone()
+    };
+    format!("{} · {compact}", saved.result.network.short_label())
+}
+
+fn compact_device_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let mut compact: String = name.chars().take(max_chars.saturating_sub(3)).collect();
+    compact.push_str("...");
+    compact
 }
 
 fn format_count(value: f64) -> String {

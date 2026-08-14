@@ -1,0 +1,62 @@
+/target/
+/dist/
+/generated-wallets/
+/gpu-helper/bin/
+/.codegraph/
+
+# IDE and local tooling
+/.idea/
+/.vscode/
+/.vs/
+/.codex/
+*.user
+*.suo
+
+# Python and generic caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.venv/
+venv/
+/temp/
+/tmp/
+
+# Native build products and OpenCL caches
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.ilk
+*.so
+*.dylib
+*.bin
+!gpu-helper/kernels/ed25519_precomp.bin
+cache-opencl.*
+
+# Temporary files and release archives
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+Thumbs.db
+.DS_Store
+
+# Local secrets
+.env
+.env.*
+*.pem
+*.key
+credentials*

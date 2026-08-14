@@ -4,7 +4,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit},
 };
 use rand::{RngCore, rngs::OsRng};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::search::SearchResult;
@@ -14,6 +14,13 @@ struct PlainExport<'a> {
     format: &'static str,
     created_at_unix: u64,
     result: &'a SearchResult,
+}
+
+#[derive(Deserialize)]
+struct PlainImport {
+    format: String,
+    created_at_unix: u64,
+    result: SearchResult,
 }
 
 #[derive(Serialize)]
@@ -66,6 +73,15 @@ pub fn export_json(result: &SearchResult, password: Option<&str>) -> Result<Vec<
         ciphertext_hex: hex::encode(ciphertext),
     })
     .map_err(|e| e.to_string())
+}
+
+pub fn import_plaintext(data: &[u8]) -> Result<(u64, SearchResult), String> {
+    let stored: PlainImport =
+        serde_json::from_slice(data).map_err(|error| format!("读取自动保存结果失败：{error}"))?;
+    if stored.format != "vanityforge/v4" {
+        return Err(format!("不支持的自动保存格式：{}", stored.format));
+    }
+    Ok((stored.created_at_unix, stored.result))
 }
 
 #[cfg(test)]
