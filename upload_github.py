@@ -313,13 +313,10 @@ def upload(options: argparse.Namespace) -> None:
             [
                 "git",
                 "clone",
-                "--depth",
-                "1",
                 "--origin",
                 "origin",
                 "--branch",
                 REMOTE_BRANCH,
-                "--single-branch",
                 REMOTE_URL,
                 str(clone_root),
             ],
@@ -374,7 +371,12 @@ def upload(options: argparse.Namespace) -> None:
                     "??????? GitHub ??? (https://github.com/settings/emails) ?????\n"
                     "  'Block command line pushes that expose my email'"
                 )
-            raise UploadError(f"???????? {push_res.returncode}??git push origin HEAD:{REMOTE_BRANCH}")
+            # Try force push if non-fast-forward
+            if "fetch first" in err_text or "non-fast-forward" in err_text or "rejected" in err_text:
+                print("> ?????????????? (force-with-lease)...")
+                push_res = run(["git", "push", "--force-with-lease", "origin", f"HEAD:{REMOTE_BRANCH}"], cwd=clone_root, check=False)
+            if push_res.returncode != 0:
+                raise UploadError(f"???????? {push_res.returncode}??git push origin HEAD:{REMOTE_BRANCH}")
         commit = git_output(clone_root, "rev-parse", "--short", "HEAD")
         print(f"\n?????{REMOTE_URL.removesuffix('.git')} (commit {commit})")
         succeeded = True
